@@ -9,10 +9,28 @@
 #include <nvsdk_ngx_helpers_dlssd_d3d.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdio>
 
 namespace erdlss {
+
+bool IsNgxDescriptorFailure(std::string_view line) {
+  constexpr std::string_view calls[] = {"NvAPI_D3D12_GetCudaMergedTextureSamplerObject",
+                                        "NvAPI_D3D12_GetCudaIndependentDescriptorObject",
+                                        "NvAPI_D3D12_GetCudaSurfaceObject"};
+  constexpr std::string_view failure = " failed - nvapi status -5";
+  for (const auto call : calls) {
+    const auto pos = line.find(call);
+    if (pos == line.npos) continue;
+    const auto tail = line.substr(pos + call.size());
+    if (!tail.starts_with(failure)) continue;
+    const auto end = tail.substr(failure.size());
+    if (end.empty() || end.front() < '0' || end.front() > '9') return true;
+  }
+  return false;
+}
+
 namespace {
 
 // Identifies this integration to NGX (any stable GUID).
@@ -52,7 +70,12 @@ const Mode& PickMode(float scale) {
   return *best;
 }
 
+// One NGX instance per add-on. The callback may run on a worker and cannot take g_dlss_mutex.
+std::atomic<bool> g_invalid_descriptor{false};
+
 void NVSDK_CONV OnNgxLog(const char* message, NVSDK_NGX_Logging_Level, NVSDK_NGX_Feature) {
+  if (!message) return;
+  if (IsNgxDescriptorFailure(message) && g_invalid_descriptor.exchange(true)) return;
   std::string line = message;
   while (!line.empty() && (line.back() == '\n' || line.back() == '\r')) line.pop_back();
   // NGX is chatty; only pass on problems.
@@ -137,6 +160,8 @@ bool Dlss::Create(ID3D12GraphicsCommandList* cmd, uint32_t width, uint32_t heigh
                   bool ray_reconstruction) {
   if (!available_ || (ray_reconstruction && !rr_available_)) return false;
   ReleaseFeature();
+  descriptor_failed_ = false;
+  g_invalid_descriptor = false;
   for (const Mode& m : kModes) NVSDK_NGX_Parameter_SetUI(params_, m.preset_hint, static_cast<unsigned>(preset));
   // Ray Reconstruction's presets (0 default, 4 D, 5 E, 6 F) have their own hints.
   static const char* const kRrHints[] = {
@@ -229,8 +254,16 @@ void Dlss::ReleaseFeature() {
   min_width_ = min_height_ = max_width_ = max_height_ = 0;
 }
 
+bool Dlss::CheckDescriptorFailure() {
+  if (!g_invalid_descriptor.load()) return false;
+  descriptor_failed_ = true;
+  status_ = "NGX could not access a CUDA descriptor (NVAPI -5). On Proton try full add-on ReShade 6.9.1 or newer.";
+  return true;
+}
+
 bool Dlss::Evaluate(ID3D12GraphicsCommandList* cmd, const DlssInputs& in) {
   if (feature_ == nullptr) return false;
+  if (CheckDescriptorFailure()) return false;
   if (rr_) {
     if (in.normal_roughness == nullptr || in.diffuse_albedo == nullptr || in.specular_albedo == nullptr) return false;
     NVSDK_NGX_D3D12_DLSSD_Eval_Params eval = {};
@@ -250,6 +283,7 @@ bool Dlss::Evaluate(ID3D12GraphicsCommandList* cmd, const DlssInputs& in) {
     eval.InMVScaleY = in.mv_scale_y;
     eval.InFrameTimeDeltaInMsec = in.frame_time_ms;
     const NVSDK_NGX_Result result = NGX_D3D12_EVALUATE_DLSSD_EXT(cmd, feature_, params_, &eval);
+    if (CheckDescriptorFailure()) return false;
     if (NVSDK_NGX_FAILED(result)) {
       status_ = "Ray Reconstruction evaluation failed " + Hex(result);
       return false;
@@ -273,6 +307,7 @@ bool Dlss::Evaluate(ID3D12GraphicsCommandList* cmd, const DlssInputs& in) {
   eval.InExposureScale = 1.0f;
   eval.InFrameTimeDeltaInMsec = in.frame_time_ms;
   const NVSDK_NGX_Result result = NGX_D3D12_EVALUATE_DLSS_EXT(cmd, feature_, params_, &eval);
+  if (CheckDescriptorFailure()) return false;
   if (NVSDK_NGX_FAILED(result)) {
     status_ = "DLSS evaluation failed " + Hex(result);
     return false;

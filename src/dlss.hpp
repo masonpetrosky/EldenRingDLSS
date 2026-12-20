@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <string>
+#include <string_view>
 
 struct NVSDK_NGX_Handle;
 struct NVSDK_NGX_Parameter;
@@ -39,6 +40,9 @@ struct DlssInputs {
 // The preset NVIDIA's default picks for the quality mode a render scale maps to: "K", "M" or "L".
 const char* DefaultPresetLetter(float scale);
 
+// NGX can report an invalid CUDA input view in its callback despite returning success from Evaluate.
+bool IsNgxDescriptorFailure(std::string_view line);
+
 class Dlss {
  public:
   // Initializes NGX for the device. nvngx_dlss.dll is loaded from `dll_dir`; NGX writes its logs to `log_dir`.
@@ -62,6 +66,7 @@ class Dlss {
   bool available() const { return available_; }
   bool rr_available() const { return rr_available_; }
   bool feature_rr() const { return rr_; }
+  bool descriptor_failed() const { return descriptor_failed_; }
   bool has_feature() const { return feature_ != nullptr; }
   uint32_t feature_width() const { return width_; }  // output size
   uint32_t feature_height() const { return height_; }
@@ -84,6 +89,8 @@ class Dlss {
   const std::string& status() const { return status_; }
 
  private:
+  bool CheckDescriptorFailure();
+  bool descriptor_failed_ = false;
   ID3D12Device* device_ = nullptr;
   NVSDK_NGX_Parameter* params_ = nullptr;
   NVSDK_NGX_Handle* feature_ = nullptr;

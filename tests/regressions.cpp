@@ -65,6 +65,21 @@ void CheckRrTransitions() {
   auto success = [] { RrEvaluation evaluation; evaluation.Complete(true); };
   success();
   Check(RawMode() == 1 && OurAoActive(), "successful RR should enable its raw lighting");
+  using erdlss::IsNgxDescriptorFailure;
+  Check(IsNgxDescriptorFailure("error: NvAPI_D3D12_GetCudaMergedTextureSamplerObject failed - nvapi status -5\n") &&
+            IsNgxDescriptorFailure("NvAPI_D3D12_GetCudaIndependentDescriptorObject failed - nvapi status -5") &&
+            IsNgxDescriptorFailure("NvAPI_D3D12_GetCudaSurfaceObject failed - nvapi status -5"),
+        "catch the specific CUDA view failures even if NGX returns success");
+  Check(!IsNgxDescriptorFailure("NvAPI_D3D12_GetCudaMergedTextureSamplerObject failed - nvapi status -50") &&
+            !IsNgxDescriptorFailure("NvAPI_D3D12_CreateCubinComputeShaderWithName failed - nvapi status -5") &&
+            !IsNgxDescriptorFailure("NvAPI_D3D12_GetCudaSurfaceObject succeeded"),
+        "ignore unrelated NVIDIA messages and other error codes");
+  PauseDlss();
+  Check(!DlssEnabled() && g_config.enabled && !g_rr_active && !OurAoActive() && !SsrWanted(),
+        "a failed input must restore native rendering without persisting a user toggle");
+  SetDlssEnabled(true);
+  Check(DlssEnabled() && !OurAoActive(), "explicit retry may use DLSS again but must start with denoised lighting");
+  success();
   SetDlssEnabled(false);
   Check(!g_rr_active && RawMode() == 0 && !OurAoActive(), "F9/overlay/remote disable must restore game lighting");
   SetDlssEnabled(true);

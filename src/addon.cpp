@@ -612,10 +612,22 @@ void Log(reshade::log::level level, const std::string& message) {
 // frames. Ini RtShadowRayGen (read only), remote "rtgen".
 std::atomic<int> g_rt_shadow_raygen{4};
 
+// Saving another overlay setting after a failed creation or a bad NGX input must not
+// change the player's preferred Enabled state.
+std::atomic<bool> g_dlss_paused{false};
+bool DlssEnabled() { return g_config.enabled && !g_dlss_paused; }
+
+void PauseDlss() {
+  g_dlss_paused = true;
+  g_rr_active = false;
+  g_reset = true;
+  g_fg.ResetHistory();
+}
+
 // Modes 2-4 (1 AO and 1 sun shadow ray per pixel at the render size, unless rtsamples says otherwise) replace the
 // game's ray generation only while Ray Reconstruction runs, which denoises them; otherwise the game's own shaders run.
 bool RrProcessingActive() {
-  return g_config.enabled && g_config.ray_reconstruction && !g_upscale_at_composite && !g_recreate.load() &&
+  return DlssEnabled() && g_config.ray_reconstruction && !g_upscale_at_composite && !g_recreate.load() &&
          g_rr_active.load() && g_rr_scale.load() == g_config.render_scale &&
          g_frame.load() <= g_rr_last_frame.load() + 1;
 }
@@ -639,6 +651,7 @@ struct RrEvaluation {
 void SetDlssEnabled(bool enabled) {
   g_rr_active = false;
   g_config.enabled = enabled;
+  g_dlss_paused = false;
   g_reset = true;
   g_fg.ResetHistory();
 }
@@ -1959,7 +1972,7 @@ bool ReplaceTaa(command_list* cmd_list, CmdData& data, const float screen[2]) {
                   valid ? "" : " - inputs incomplete, keeping the game's TAA");
     SetInfo(text);
   }
-  if (!valid || !scene_ok || (!g_config.enabled && !g_fg.attached())) return false;
+  if (!valid || !scene_ok || (!DlssEnabled() && !g_fg.attached())) return false;
   // A parallel scene list can be a frame behind. Use the same corrected projection offset
   // in render pixels for both Streamline and NGX, including while toggling DLSS.
   const float scene_x = scene.jitter_ndc_x * 0.5f * in_width;
@@ -1968,7 +1981,7 @@ bool ReplaceTaa(command_list* cmd_list, CmdData& data, const float screen[2]) {
   float jitter_y = g_config.flip_jitter_y ? -scene_y : scene_y;
   CheckJitter(scene_x, scene_y, &jitter_x, &jitter_y);
   if (g_fg.attached()) TagFrameGeneration(cmd_list, depth, motion, scene, height, in_width, in_height, jitter_x, jitter_y);
-  if (!g_config.enabled || !g_nvidia_ready) return false;
+  if (!DlssEnabled() || !g_nvidia_ready) return false;
 
   std::lock_guard lock(g_dlss_mutex);
   if (!g_dlss.available()) return false;
@@ -2004,8 +2017,8 @@ bool ReplaceTaa(command_list* cmd_list, CmdData& data, const float screen[2]) {
                       want_rr ? g_rr_preset.load() : g_config.preset, true, !game_exposure, want_rr);
     RestoreState(cmd_list, data);
     if (!created) {
-      g_config.enabled = false;
-      Log(reshade::log::level::error, g_dlss.status() + "; DLSS disabled.");
+      PauseDlss();
+      Log(reshade::log::level::error, g_dlss.status() + ". Using game TAA. Toggle DLSS to retry.");
     } else {
       g_scale_requested = g_frame.load();
       Log(reshade::log::level::info, "Created DLSS feature for render scale " +
@@ -2072,7 +2085,11 @@ bool ReplaceTaa(command_list* cmd_list, CmdData& data, const float screen[2]) {
   if (!ok) {
     g_reset = true;
     g_recreate = true;
-    if (++g_failures == 1) Log(reshade::log::level::error, g_dlss.status());
+    if (g_dlss.descriptor_failed()) {
+      PauseDlss();
+      g_recreate = true;
+    }
+    if (++g_failures == 1 || g_dlss.descriptor_failed()) Log(reshade::log::level::error, g_dlss.status());
     return false;
   }
   rr_evaluation.Complete(g_dlss.feature_rr());
@@ -2147,8 +2164,8 @@ void FinishUpscale(command_list* cmd_list, CmdData& data) {
                       g_config.render_scale, g_config.preset, false, false);
     RestoreState(cmd_list, data);
     if (!created) {
-      g_config.enabled = false;
-      Log(reshade::log::level::error, g_dlss.status() + "; DLSS disabled.");
+      PauseDlss();
+      Log(reshade::log::level::error, g_dlss.status() + ". Using game TAA. Toggle DLSS to retry.");
     } else {
       g_scale_requested = g_frame.load();
       Log(reshade::log::level::info, "Created DLSS feature for render scale " +
@@ -2180,7 +2197,11 @@ void FinishUpscale(command_list* cmd_list, CmdData& data) {
   const bool ok = g_dlss.Evaluate(native, dl);
   RestoreState(cmd_list, data);
   if (!ok) {
-    if (++g_failures == 1) Log(reshade::log::level::error, g_dlss.status());
+    if (g_dlss.descriptor_failed()) {
+      PauseDlss();
+      g_recreate = true;
+    }
+    if (++g_failures == 1 || g_dlss.descriptor_failed()) Log(reshade::log::level::error, g_dlss.status());
     return;
   }
   cmd_list->barrier(g_output, resource_usage::unordered_access, resource_usage::copy_source);
@@ -3952,7 +3973,7 @@ void SignList(command_list* cmd_list, CmdData& data, bool draw) {
     std::lock_guard names_lock(g_kind_names_mutex);
     if (g_kind_names.size() < 4096) g_kind_names.try_emplace(data.signature, first);
   }
-  if (!g_post_fix || !g_config.enabled || g_config.render_scale >= 1.0f || g_last_out_width.load() == 0) return;
+  if (!g_post_fix || !DlssEnabled() || g_config.render_scale >= 1.0f || g_last_out_width.load() == 0) return;
   // Particle lists start with an effect's pipeline (GXFfx*, *_VFX_*), before the TAA as well as after it.
   const bool particles = first.rfind("GXFfx", 0) == 0 || first.find("_VFX_") != std::string::npos;
   {
@@ -4012,7 +4033,7 @@ void OnExecuteCommandList(command_queue* queue, command_list* cmd_list) {
   std::lock_guard lock(g_kinds_mutex);
   // Counted only while the passes after the TAA are corrected: with DLSS off (F9) none are, on purpose.
   if (!data->dual && data->post_fix != g_frame_taa_submitted && !data->has_taa && !data->has_ui && g_post_fix &&
-      g_config.enabled && g_last_out_width.load() != 0) {
+      DlssEnabled() && g_last_out_width.load() != 0) {
     ++(g_frame_taa_submitted ? g_unhandled_after : g_unhandled_before);
     NoteSurpriseLocked(*data, g_frame_taa_submitted);
   }
@@ -4174,7 +4195,7 @@ bool OnIndirect(command_list* cmd_list, indirect_command, resource, uint64_t, ui
 bool ReadBoundConstants(command_list* cmd_list, shader_stage stage, uint32_t reg, uint32_t offset, void* out,
                         uint32_t size);
 
-bool SsrWanted() { return g_config.water_reflections && g_config.enabled && g_config.render_scale < 0.99f; }
+bool SsrWanted() { return g_config.water_reflections && DlssEnabled() && g_config.render_scale < 0.99f; }
 
 // The water's reflection passes and lit draws come before the TAA: they run in lists before it and in lists decided
 // at submission (`dual`), which nearly always land before it. The water's lit draws sometimes record in a list whose
@@ -4464,7 +4485,7 @@ void SsrLitDraw(command_list* cmd_list, const CmdData& data) {
 // Work at the draws after the TAA: learning the buffers the stretch needs, the pass log, and the composite.
 void OnPostPass(command_list* cmd_list, CmdData& data) {
   if (g_passlog_frame.load() != 0) LogPass(cmd_list, data);
-  if (g_config.render_scale >= 1.0f || !g_config.enabled) return;
+  if (g_config.render_scale >= 1.0f || !DlssEnabled()) return;
   if (data.pass == Pass::kEmissiveGlow || data.pass == Pass::kDofCoc) {
     std::lock_guard resource_lock(g_resource_cache_mutex);
     device* const dev = cmd_list->get_device();
@@ -4836,7 +4857,7 @@ bool OnDraw(command_list* cmd_list, uint32_t vertex_count, uint32_t instance_cou
   if (data->pass == Pass::kCameraMotion && g_config.object_blur && BlurRunning() &&
       CameraMotionDraw(cmd_list, vertex_count, instance_count, first_vertex, first_instance))
     return true;
-  if (data->pass == Pass::kLightDir && g_config.enabled && g_config.ray_reconstruction && g_nvidia_ready &&
+  if (data->pass == Pass::kLightDir && DlssEnabled() && g_config.ray_reconstruction && g_nvidia_ready &&
       g_dlss.rr_available() && RayTracingActive())
     MakeRrGuides(cmd_list, *data);
   if (data->pass == Pass::kAoReproj && RawMode() == 2)
@@ -5656,7 +5677,7 @@ void LogOutputMode(swapchain* sc) {
 void ApplyRenderScale() {
   float scale = 1.0f;
   const uint64_t frame = g_frame.load();
-  if (g_config.enabled && g_config.render_scale < 1.0f && g_nvidia_ready &&
+  if (DlssEnabled() && g_config.render_scale < 1.0f && g_nvidia_ready &&
       (frame <= g_last_upscale.load() + 4 || frame <= g_scale_requested.load() + 30)) {
     std::lock_guard lock(g_dlss_mutex);
     if (g_dlss.has_feature() && g_dlss.feature_hdr() != g_upscale_at_composite &&
@@ -5727,9 +5748,9 @@ void OnPresent(command_queue* queue, swapchain* sc, const rect*, const rect*, ui
   const bool modifier =
       ((GetAsyncKeyState(VK_MENU) | GetAsyncKeyState(VK_CONTROL) | GetAsyncKeyState(VK_SHIFT)) & 0x8000) != 0;
   if (KeyPressed(g_config.toggle_key) && !modifier) {
-    SetDlssEnabled(!g_config.enabled);
+    SetDlssEnabled(!DlssEnabled());
     SaveConfig();
-    Log(reshade::log::level::info, g_config.enabled ? "DLSS on." : "DLSS off (game TAA).");
+    Log(reshade::log::level::info, DlssEnabled() ? "DLSS on." : "DLSS off (game TAA).");
   }
 
   if (g_recreate.exchange(false) && g_nvidia_ready) {
@@ -6468,12 +6489,13 @@ void FrameGenerationOverlay() {
 
 void OnOverlay(effect_runtime* runtime) {
   if (runtime->get_device() != g_device) return;
-  bool enabled = g_config.enabled;
+  bool enabled = DlssEnabled();
   if (ImGui::Checkbox("Use DLSS instead of the game's TAA", &enabled)) {
     SetDlssEnabled(enabled);
     SaveConfig();
   }
   ImGui::SetItemTooltip("Toggle in game with F9 (ToggleKey in EldenRingDLSS.ini).");
+  if (g_dlss_paused) ImGui::TextWrapped("Using game TAA. %s Toggle DLSS to retry.", DlssStatus().c_str());
   bool rr = g_config.ray_reconstruction;
   if (ImGui::Checkbox("Ray Reconstruction", &rr)) {
     SetRayReconstruction(rr);
@@ -6488,7 +6510,7 @@ void OnOverlay(effect_runtime* runtime) {
   const bool rr_running = RrProcessingActive();
   if (g_config.ray_reconstruction) {
     const char* state = "  running";
-    if (!g_config.enabled)
+    if (!DlssEnabled())
       state = "  needs DLSS on";
     else if (!g_nvidia_ready)
       state = "  starting";
@@ -6503,7 +6525,7 @@ void OnOverlay(effect_runtime* runtime) {
     else if (OurAoActive())
       state = "  running, with the add-on's rays";
     ImGui::TextUnformatted(state);
-  } else if (g_config.enabled && g_nvidia_ready && g_dlss.rr_available() && RayTracingActive()) {
+  } else if (DlssEnabled() && g_nvidia_ready && g_dlss.rr_available() && RayTracingActive()) {
     ImGui::TextUnformatted("  recommended: the game's ray tracing is on");
   }
 
@@ -6540,7 +6562,7 @@ void OnOverlay(effect_runtime* runtime) {
   ImGui::SetItemTooltip("The scene renders at this share of the screen size (per axis) and DLSS upscales it: 100%% "
                         "is DLAA, 67%% matches DLSS Quality, 58%% Balanced, 50%% Performance. The texture mip bias "
                         "follows at the next start.");
-  if (g_config.enabled && g_input_width.load() != 0)
+  if (DlssEnabled() && g_input_width.load() != 0)
     ImGui::Text("  rendering %ux%u of %ux%u", g_input_width.load(), g_input_height.load(), g_render_width.load(),
                 g_render_height.load());
   if (g_render_scale_missing) ImGui::Text("  the engine's scale control was not found; rendering at full size");
