@@ -1,5 +1,25 @@
 # Elden Ring DLSS handoff
 
+## 0.4.3 · 2026-12-20
+
+Use the [upgrade guide](support.md) and [RR capture protocol](raytracing.md). Older notes below describe previous builds.
+The public package uses ReShade 6.9.1 with full add-on support and the signed DLSS 310.9.16 runtimes.
+Keep the untracked local handoff and capture files out of the public branch.
+
+- All tree animation dispatches and geometry refits pass through. The mod has no throttled raster path.
+  Track `rtinfo` after a few seconds of gameplay to separate active refits from title-screen averages.
+- `init_pipeline` and `bind_pipeline` select shadow and AO shader identifiers for the bound state object.
+  Test `rtgen` for redirects, copies and AO draws with zero failed or unmapped events. Expect zero redirects
+  with RT off, with RR off or on an unknown pipeline.
+- Use `rr` to check ordered submissions and missing guide buffers. Crossings of the CPU Present counter
+  alone are normal. The zip check recorded 2,678 ordered RR evaluations and zero missing across loads,
+  render-size transitions, switching RR off/on and a pan. Verified the guide ranges and signed mask at
+  3840×2160, 2572×1448 and 1920×1080. A fast pan with 74.9 pixels of median motion had zero active hint pixels.
+- With game RT disabled, two eight-frame captures at native and 67% showed tree patches every frame,
+  SR and zero custom rays or RR hints. Keep separate reports open for high-FPS flashes and Linux.
+- Re-run the CPU, installed executable, NPC, trees, water and NGX suites before publishing. This build passed
+  350, 352, 820, 482, 398 and 463 checks respectively (the suites include overlapping checks).
+
 ## 0.4.2 · 2026-12-20
 
 Start with the [support guide](support.md) and [changelog](../CHANGELOG.md). This D3D12

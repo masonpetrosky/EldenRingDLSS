@@ -15,6 +15,7 @@
 #include "kWindPatchCs.h"
 #include "kWindResolveArgsCs.h"
 #include "kWindResolvePs.h"
+#include "kWindResolveMaskPs.h"
 #include "kWindResolveVs.h"
 #include "kTreeWindAdvanceCs.h"
 #include "kTreeWindClearCs.h"
@@ -643,9 +644,9 @@ bool WindMotion::RecordStreams(ID3D12GraphicsCommandList* cmd, uint64_t pipeline
 
 // The resolve tests against the scene depth through a read-only depth-stencil view, so the rasterizer drops
 // fragments behind the visible surface before the pixel shader runs.
-ID3D12PipelineState* WindMotion::ResolvePipeline(DXGI_FORMAT dsv_format) {
+ID3D12PipelineState* WindMotion::ResolvePipeline(DXGI_FORMAT dsv_format, bool coverage) {
   std::lock_guard lock(resolve_mutex_);
-  ID3D12PipelineState*& pso = resolve_psos_[static_cast<int>(dsv_format)];
+  ID3D12PipelineState*& pso = resolve_psos_[static_cast<int>(dsv_format) * 2 + (coverage ? 1 : 0)];
   if (pso != nullptr) return pso;
   D3D12_GRAPHICS_PIPELINE_STATE_DESC desc = {};
   desc.pRootSignature = resolve_rs_;
@@ -662,6 +663,11 @@ ID3D12PipelineState* WindMotion::ResolvePipeline(DXGI_FORMAT dsv_format) {
   desc.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
   desc.NumRenderTargets = 1;
   desc.RTVFormats[0] = DXGI_FORMAT_R16G16_FLOAT;
+  if (coverage) {
+    desc.PS = {kWindResolveMaskPs, sizeof(kWindResolveMaskPs)};
+    desc.NumRenderTargets = 2;
+    desc.RTVFormats[1] = DXGI_FORMAT_R8_UNORM;
+  }
   desc.DSVFormat = dsv_format;
   desc.SampleDesc.Count = 1;
   if (FAILED(device_->CreateGraphicsPipelineState(&desc, IID_PPV_ARGS(&pso)))) pso = nullptr;
@@ -669,7 +675,8 @@ ID3D12PipelineState* WindMotion::ResolvePipeline(DXGI_FORMAT dsv_format) {
 }
 
 bool WindMotion::Resolve(ID3D12GraphicsCommandList* cmd, ID3D12Resource* motion, ID3D12Resource* depth,
-                         uint32_t width, uint32_t height, float encode_scale, float encode_bias) {
+                         uint32_t width, uint32_t height, float encode_scale, float encode_bias,
+                         D3D12_CPU_DESCRIPTOR_HANDLE coverage) {
   const D3D12_RESOURCE_DESC dd = depth->GetDesc();
   DXGI_FORMAT srv_format, dsv_format;
   D3D12_DSV_FLAGS dsv_flags = D3D12_DSV_FLAG_READ_ONLY_DEPTH;
@@ -683,7 +690,7 @@ bool WindMotion::Resolve(ID3D12GraphicsCommandList* cmd, ID3D12Resource* motion,
   } else {
     return false;
   }
-  ID3D12PipelineState* const pso = ResolvePipeline(dsv_format);
+  ID3D12PipelineState* const pso = ResolvePipeline(dsv_format, coverage.ptr != 0);
   if (pso == nullptr) return false;
   Marker(cmd, L"ERDLSS stream resolve");
 
@@ -749,7 +756,8 @@ bool WindMotion::Resolve(ID3D12GraphicsCommandList* cmd, ID3D12Resource* motion,
   const float z_scale = 1.0f + tolerance;  // pulls fragments forward so the depth test keeps near matches
   cmd->SetGraphicsRoot32BitConstants(4, 1, &z_scale, 5);
   cmd->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-  cmd->OMSetRenderTargets(1, &rtv_cpu, FALSE, &dsv_cpu);
+  const D3D12_CPU_DESCRIPTOR_HANDLE rtvs[] = {rtv_cpu, coverage};
+  cmd->OMSetRenderTargets(coverage.ptr != 0 ? 2 : 1, rtvs, FALSE, &dsv_cpu);
   const D3D12_VIEWPORT viewport = {0, 0, static_cast<float>(width), static_cast<float>(height), 0, 1};
   const D3D12_RECT scissor = {0, 0, static_cast<LONG>(width), static_cast<LONG>(height)};
   cmd->RSSetViewports(1, &viewport);

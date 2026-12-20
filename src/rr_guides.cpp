@@ -12,8 +12,8 @@ namespace erdlss {
 namespace {
 
 constexpr D3D12_RESOURCE_STATES kRead = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
-constexpr DXGI_FORMAT kFormats[3] = {DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_R8G8B8A8_UNORM,
-                                     DXGI_FORMAT_R8G8B8A8_UNORM};
+constexpr DXGI_FORMAT kFormats[] = {DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_R8G8B8A8_UNORM,
+                                    DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R32_FLOAT};
 
 }  // namespace
 
@@ -39,15 +39,16 @@ bool RrGuides::Init(ID3D12Device* device) {
   pso.RasterizerState.DepthClipEnable = TRUE;
   pso.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
   pso.SampleDesc.Count = 1;
-  pso.NumRenderTargets = 3;
-  for (int i = 0; i < 3; ++i) {
+  static_assert(_countof(kFormats) == kTargetCount);
+  pso.NumRenderTargets = kTargetCount;
+  for (uint32_t i = 0; i < kTargetCount; ++i) {
     pso.BlendState.RenderTarget[i].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
     pso.RTVFormats[i] = kFormats[i];
   }
   D3D12_DESCRIPTOR_HEAP_DESC heap = {D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, kSlots * 4,
                                      D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, 0};
   const bool heaps = SUCCEEDED(device->CreateDescriptorHeap(&heap, IID_PPV_ARGS(&srv_heap_))) &&
-                     (heap = {D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 3, D3D12_DESCRIPTOR_HEAP_FLAG_NONE, 0},
+                     (heap = {D3D12_DESCRIPTOR_HEAP_TYPE_RTV, kTargetCount, D3D12_DESCRIPTOR_HEAP_FLAG_NONE, 0},
                       SUCCEEDED(device->CreateDescriptorHeap(&heap, IID_PPV_ARGS(&rtv_heap_))));
   if (rs_ == nullptr || FAILED(device->CreateGraphicsPipelineState(&pso, IID_PPV_ARGS(&pso_))) || !heaps) {
     status_ = "root signature, pipeline or descriptor heap creation failed";
@@ -83,9 +84,10 @@ bool RrGuides::EnsureTargets(uint32_t width, uint32_t height) {
   desc.MipLevels = 1;
   desc.SampleDesc.Count = 1;
   desc.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
-  static const wchar_t* const kNames[3] = {L"EldenRingDLSS RR normals and roughness", L"EldenRingDLSS RR diffuse albedo",
-                                           L"EldenRingDLSS RR specular albedo"};
-  for (int i = 0; i < 3; ++i) {
+  static const wchar_t* const kNames[] = {L"EldenRingDLSS RR normals and roughness", L"EldenRingDLSS RR diffuse albedo",
+                                          L"EldenRingDLSS RR specular albedo", L"EldenRingDLSS RR hardware depth"};
+  static_assert(_countof(kNames) == kTargetCount);
+  for (uint32_t i = 0; i < kTargetCount; ++i) {
     desc.Format = kFormats[i];
     if (FAILED(device_->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, kRead, nullptr,
                                                 IID_PPV_ARGS(&targets_[i])))) {
@@ -128,11 +130,11 @@ bool RrGuides::Run(ID3D12GraphicsCommandList* cmd, const GuideInputs& in, uint32
   srv(in.gbuffer2, DXGI_FORMAT_R8G8B8A8_UNORM_SRGB, 2);
   srv(in.depth, DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS, 3);
 
-  D3D12_RESOURCE_BARRIER barriers[3];
-  for (int i = 0; i < 3; ++i) barriers[i] = Transition(targets_[i], kRead, D3D12_RESOURCE_STATE_RENDER_TARGET);
-  cmd->ResourceBarrier(3, barriers);
+  D3D12_RESOURCE_BARRIER barriers[kTargetCount];
+  for (uint32_t i = 0; i < kTargetCount; ++i) barriers[i] = Transition(targets_[i], kRead, D3D12_RESOURCE_STATE_RENDER_TARGET);
+  cmd->ResourceBarrier(kTargetCount, barriers);
   D3D12_CPU_DESCRIPTOR_HANDLE rtv = rtv_heap_->GetCPUDescriptorHandleForHeapStart();
-  cmd->OMSetRenderTargets(3, &rtv, TRUE, nullptr);
+  cmd->OMSetRenderTargets(kTargetCount, &rtv, TRUE, nullptr);
   cmd->SetDescriptorHeaps(1, &srv_heap_);
   cmd->SetGraphicsRootSignature(rs_);
   cmd->SetPipelineState(pso_);
@@ -156,8 +158,8 @@ bool RrGuides::Run(ID3D12GraphicsCommandList* cmd, const GuideInputs& in, uint32
   cmd->RSSetScissorRects(1, &scissor);
   cmd->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
   cmd->DrawInstanced(3, 1, 0, 0);
-  for (int i = 0; i < 3; ++i) barriers[i] = Transition(targets_[i], D3D12_RESOURCE_STATE_RENDER_TARGET, kRead);
-  cmd->ResourceBarrier(3, barriers);
+  for (uint32_t i = 0; i < kTargetCount; ++i) barriers[i] = Transition(targets_[i], D3D12_RESOURCE_STATE_RENDER_TARGET, kRead);
+  cmd->ResourceBarrier(kTargetCount, barriers);
   return true;
 }
 

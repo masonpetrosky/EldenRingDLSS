@@ -56,3 +56,10 @@ float2 PSMain(Vertex v) : SV_Target {
   const float2 delta = v.cur.xy / v.cur.w - v.prev.xy / v.prev.w;
   return delta * g_Scale + g_Bias;
 }
+
+// Tag only fragments that actually passed the visibility and alpha-hole depth test.
+// The resolve can also contain skinned actors. The foliage pass checks the object's stencil class.
+void MaskMain(Vertex v, out float2 motion : SV_Target0, out float coverage : SV_Target1) {
+  motion = PSMain(v);
+  coverage = 1.0;
+}

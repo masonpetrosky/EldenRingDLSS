@@ -139,6 +139,10 @@ bool Dlss::Init(ID3D12Device* device, const std::wstring& dll_dir, const std::ws
     status_ = "NGX parameter allocation failed " + Hex(result);
     return false;
   }
+  if (rr_available_ && NVSDK_NGX_FAILED(NVSDK_NGX_D3D12_AllocateParameters(&rr_params_))) {
+    rr_params_ = nullptr;
+    rr_available_ = false;
+  }
   available_ = true;
   status_ = "ready";
   return true;
@@ -146,6 +150,9 @@ bool Dlss::Init(ID3D12Device* device, const std::wstring& dll_dir, const std::ws
 
 void Dlss::Shutdown() {
   ReleaseFeature();
+  if (rr_params_ != nullptr) NVSDK_NGX_D3D12_DestroyParameters(rr_params_);
+  rr_params_ = nullptr;
+  rr_available_ = false;
   if (params_ != nullptr) NVSDK_NGX_D3D12_DestroyParameters(params_);
   params_ = nullptr;
   if (initialized_) NVSDK_NGX_D3D12_Shutdown1(device_);
@@ -172,7 +179,7 @@ bool Dlss::Create(ID3D12GraphicsCommandList* cmd, uint32_t width, uint32_t heigh
       NVSDK_NGX_Parameter_RayReconstruction_Hint_Render_Preset_Performance,
       NVSDK_NGX_Parameter_RayReconstruction_Hint_Render_Preset_UltraPerformance};
   if (ray_reconstruction)
-    for (const char* hint : kRrHints) NVSDK_NGX_Parameter_SetUI(params_, hint, static_cast<unsigned>(preset));
+    for (const char* hint : kRrHints) NVSDK_NGX_Parameter_SetUI(rr_params_, hint, static_cast<unsigned>(preset));
 
   // The smallest render size the mode accepts; the feature is created for the size the game renders at, not the
   // mode's largest (that would make presets L and M cost a full-size input).
@@ -181,8 +188,10 @@ bool Dlss::Create(ID3D12GraphicsCommandList* cmd, uint32_t width, uint32_t heigh
   float sharpness = 0;
   NVSDK_NGX_Parameter* caps = nullptr;
   if (NVSDK_NGX_SUCCEED(NVSDK_NGX_D3D12_GetCapabilityParameters(&caps)) && caps != nullptr) {
-    if (NVSDK_NGX_FAILED(NGX_DLSS_GET_OPTIMAL_SETTINGS(caps, width, height, mode.value, &optimal_w, &optimal_h,
-                                                       &max_w, &max_h, &min_w, &min_h, &sharpness)))
+    // RR has a separate optimal-settings callback (RR guide section 5.5).
+    const auto query = ray_reconstruction ? NGX_DLSSD_GET_OPTIMAL_SETTINGS : NGX_DLSS_GET_OPTIMAL_SETTINGS;
+    if (NVSDK_NGX_FAILED(query(caps, width, height, mode.value, &optimal_w, &optimal_h, &max_w, &max_h,
+                               &min_w, &min_h, &sharpness)))
       max_w = 0;
     NVSDK_NGX_D3D12_DestroyParameters(caps);
   }
@@ -207,7 +216,7 @@ bool Dlss::Create(ID3D12GraphicsCommandList* cmd, uint32_t width, uint32_t heigh
     create.InTargetHeight = height;
     create.InPerfQualityValue = mode.value;
     create.InFeatureCreateFlags = flags;
-    result = NGX_D3D12_CREATE_DLSSD_EXT(cmd, 1, 1, &feature_, params_, &create);
+    result = NGX_D3D12_CREATE_DLSSD_EXT(cmd, 1, 1, &feature_, rr_params_, &create);
   } else {
     NVSDK_NGX_DLSS_Create_Params create = {};
     create.Feature.InWidth = max_w;
@@ -235,13 +244,13 @@ bool Dlss::Create(ID3D12GraphicsCommandList* cmd, uint32_t width, uint32_t heigh
   auto_exposure_ = auto_exposure;
   rr_ = ray_reconstruction;
   char text[192];
-  std::snprintf(text, sizeof(text), "running %s%s (preset %d), render %ux%u to %ux%u, output %ux%u (%s)",
-                ray_reconstruction ? "Ray Reconstruction " : "", mode.name, preset, min_w, min_h, max_w, max_h, width,
-                height,
-                ray_reconstruction ? "no exposure"
-                : !hdr             ? "after tonemapping"
-                : auto_exposure    ? "auto-exposure"
-                                   : "game exposure");
+  if (ray_reconstruction)
+    std::snprintf(text, sizeof(text), "running Ray Reconstruction %s (preset %d), render %ux%u, output %ux%u",
+                  mode.name, preset, max_w, max_h, width, height);
+  else
+    std::snprintf(text, sizeof(text), "running %s (preset %d), render %ux%u to %ux%u, output %ux%u (%s)",
+                  mode.name, preset, min_w, min_h, max_w, max_h, width, height,
+                  !hdr ? "after tonemapping" : auto_exposure ? "auto-exposure" : "game exposure");
   status_ = text;
   return true;
 }
@@ -265,6 +274,7 @@ bool Dlss::Evaluate(ID3D12GraphicsCommandList* cmd, const DlssInputs& in) {
   if (feature_ == nullptr) return false;
   if (CheckDescriptorFailure()) return false;
   if (rr_) {
+    if (!accepts(in.width, in.height)) return false;
     if (in.normal_roughness == nullptr || in.diffuse_albedo == nullptr || in.specular_albedo == nullptr) return false;
     NVSDK_NGX_D3D12_DLSSD_Eval_Params eval = {};
     eval.pInColor = in.color;
@@ -273,6 +283,7 @@ bool Dlss::Evaluate(ID3D12GraphicsCommandList* cmd, const DlssInputs& in) {
     eval.pInMotionVectors = in.motion;
     eval.pInDiffuseAlbedo = in.diffuse_albedo;
     eval.pInSpecularAlbedo = in.specular_albedo;
+    eval.pInResponsivityMask = in.responsivity;
     eval.pInNormals = in.normal_roughness;
     eval.pInRoughness = in.normal_roughness;  // packed: read from the normals' alpha
     eval.InJitterOffsetX = in.jitter_x;
@@ -282,7 +293,7 @@ bool Dlss::Evaluate(ID3D12GraphicsCommandList* cmd, const DlssInputs& in) {
     eval.InMVScaleX = in.mv_scale_x;
     eval.InMVScaleY = in.mv_scale_y;
     eval.InFrameTimeDeltaInMsec = in.frame_time_ms;
-    const NVSDK_NGX_Result result = NGX_D3D12_EVALUATE_DLSSD_EXT(cmd, feature_, params_, &eval);
+    const NVSDK_NGX_Result result = NGX_D3D12_EVALUATE_DLSSD_EXT(cmd, feature_, rr_params_, &eval);
     if (CheckDescriptorFailure()) return false;
     if (NVSDK_NGX_FAILED(result)) {
       status_ = "Ray Reconstruction evaluation failed " + Hex(result);

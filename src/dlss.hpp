@@ -22,6 +22,7 @@ struct DlssInputs {
   ID3D12Resource* motion = nullptr;
   ID3D12Resource* output = nullptr;  // output resolution, in UNORDERED_ACCESS state
   ID3D12Resource* exposure = nullptr;  // 1x1 R32_FLOAT, or null when the feature uses auto-exposure
+  ID3D12Resource* responsivity = nullptr;  // RR preset F only, input-size R16_FLOAT in [-1, 1].
   ID3D12Resource* bias_mask = nullptr;  // R8_UNORM bias-current-color mask (1 = trust the current frame), optional
   uint32_t width = 0;                // render resolution (the inputs' sub-rectangle)
   uint32_t height = 0;
@@ -75,6 +76,7 @@ class Dlss {
   uint32_t feature_render_height() const { return max_height_; }
   // Whether evaluations may pass this render size.
   bool accepts(uint32_t width, uint32_t height) const {
+    if (rr_) return width == max_width_ && height == max_height_;
     return width >= min_width_ && height >= min_height_ && width <= max_width_ && height <= max_height_;
   }
   // The render / output ratios accepted on both axes.
@@ -92,7 +94,9 @@ class Dlss {
   bool CheckDescriptorFailure();
   bool descriptor_failed_ = false;
   ID3D12Device* device_ = nullptr;
+  // NGX retains parameter values and resource pointers. Never hand SR a block previously used by RR.
   NVSDK_NGX_Parameter* params_ = nullptr;
+  NVSDK_NGX_Parameter* rr_params_ = nullptr;
   NVSDK_NGX_Handle* feature_ = nullptr;
   bool initialized_ = false;
   bool available_ = false;

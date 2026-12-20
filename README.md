@@ -1,14 +1,15 @@
 # Elden Ring DLSS
 
-**Updating to 0.4.2?** Use [ReShade 6.9.1 with full add-on support](https://reshade.me/).
-If you're on ReShade 6.8, replace both `ReShade64.asi` and `EldenRingDLSS.addon64`. Keep your INI files.
+**Updating to 0.4.3?** Use [ReShade 6.9.1 with full add-on support](https://reshade.me/).
+Replace `EldenRingDLSS.addon64`, `nvngx_dlss.dll` and `nvngx_dlssd.dll` together. Keep your INI files.
+On 6.8 or 6.9.0, also replace `ReShade64.asi` with the full add-on build of 6.9.1.
 [Upgrade help and known issues](docs/support.md) · [Changelog](CHANGELOG.md)
 
-A [ReShade](https://reshade.me) 6.9 add-on that replaces ELDEN RING's temporal anti-aliasing with NVIDIA DLSS on
+A [ReShade](https://reshade.me) 6.9.1 add-on that replaces ELDEN RING's temporal anti-aliasing with NVIDIA DLSS on
 Direct3D 12: DLAA at native resolution, or upscaling from a lower render resolution through the engine's own
-(console) dynamic resolution, plus several fixes the game needs before DLSS looks right. It also makes the game's
-ray tracing cheaper, and replaces its ray tracing denoisers with DLSS Ray Reconstruction, fed by the add-on's own
-rays.
+(console) dynamic resolution, plus several fixes the game needs before DLSS looks right. With ray tracing enabled, the
+add-on can replace the game's denoisers with DLSS Ray Reconstruction and trace its own sun shadows and ambient
+occlusion. Vegetation updates every rendered frame.
 
 This is a personal research project, developed and tested on one machine (RTX 5070 Ti, 4K HDR and 1080p SDR,
 ELDEN RING App Ver.
@@ -25,7 +26,8 @@ between shots). The game's TAA sharpens its output, which reads as crisper in a 
 in motion; DLSS drops that noise, and detail of 4 px and coarser is the same. `GameSharpening=1` puts the game's
 sharpening back on top of DLSS if you prefer that look.
 
-Frame rates with 0.2.0's release settings (RTX 5070 Ti, 3840x2160, HDR, Maximum settings, frame cap removed; 5 s
+**Historical results.** Version 0.4.3 stopped skipping vegetation updates. Expect different frame rates from
+these measurements with 0.2.0's release settings (RTX 5070 Ti, 3840x2160, HDR, Maximum settings, frame cap removed; 5 s
 each with PresentMon; motion vectors for grass, bushes and characters, trees off; the trees, on by default since
 0.4.0, add about 0.5 ms in a forest):
 
@@ -62,7 +64,7 @@ bushes and 0.3-0.4 ms for characters at 4K and 50% (`-Round mvcost`), and about 
   Balanced, 0.67 = Quality). Everything after the TAA was queued by the engine at the render size; the add-on
   corrects those passes per draw (viewports, scissors, resolution constants), stretches the render-size inputs they
   read, and decides at submission time (with GPU predicates) for command lists that land on either side of the TAA.
-- **Correct jitter**: a longer jitter cycle while upscaling (the game cycles 8 positions), taken from the TAA
+- **Correct jitter** with at least 32 positions during Ray Reconstruction and a longer cycle while upscaling, taken from the TAA
   filter's own counter (the scene constants are sometimes a frame stale, which presets M and L show as judder).
 - **Water reflections at the native size while upscaling** (`WaterReflections=1`, also in the overlay): the game
   traces the water's screen-space reflections at half the render size, so at 50% they had a quarter of the native
@@ -82,9 +84,8 @@ bushes and 0.3-0.4 ms for characters at 4K and 50% (`-Round mvcost`), and about 
   and the frame without its HUD (taken at the game's final UI composite), so the HUD stays sharp. 2x on RTX 40 cards,
   up to 6x or dynamic on RTX 50 cards; Streamline's Reflex runs with it. At a castle courtyard in 4K at 50% with Ray
   Reconstruction on an RTX 5070 Ti: 70 fps off, 120 at 2x, 168 at 3x, 208 at 4x, evenly paced.
-- **Cheaper ray tracing**: the game re-animates and refits ~200 bottom-level acceleration structures every frame;
-  the add-on refits vegetation by distance (near every frame, far every 2nd/4th frame) and characters every frame,
-  which halved the ray tracing cost on Maximum in testing.
+- **Tree shadows** now follow each rendered frame. Older builds sometimes held distant foliage in the
+  same ray-traced pose for two or four frames. Updating it every frame costs GPU time.
 - **DLSS Ray Reconstruction** (overlay checkbox, `RayReconstruction=1`) while the game's ray tracing is on: it
   replaces the game's denoisers, which blur the sun shadows of grass and leaves and ghost under trees. The add-on
   draws RR's guide buffers (world normals, roughness, diffuse and specular albedo) from the game's G-buffer and
@@ -101,12 +102,14 @@ bushes and 0.3-0.4 ms for characters at 4K and 50% (`-Round mvcost`), and about 
 ELDEN RING ray traces sun shadows and ambient occlusion (Ray Tracing Quality in the graphics settings). The add-on
 changes three things:
 
-- **Cheaper acceleration structures**: the game re-animates and refits about 200 bottom-level structures every
-  frame. The add-on refits distant vegetation every 2nd or 4th frame, which with the game's TAA took the frame on
-  Maximum from 24.8 to 21.2 ms, the motion vectors' cost included (the first two rows of the table above).
+- **Animated geometry** keeps the game's full update rate for vegetation and characters. The non-RT path
+  already does this. The tree wind distance setting affects motion vectors only.
 - **DLSS Ray Reconstruction** replaces the game's shadow and AO denoisers (a temporal filter with about 10 frames of
   history, then two à-trous blurs at half size). It keeps the shadows of grass blades and leaves sharp and ghosts
-  less under trees. Tick "Ray Reconstruction" in the overlay; it runs while the game's ray tracing is on.
+  less under trees. Tick "Ray Reconstruction" in the overlay while the game's ray tracing is on.
+  **RR foliage stability** (`RrFoliageStability=1.00`) asks RR preset F to reduce shimmer on slowly moving
+  leaves. It needs tree motion vectors. Lower it if fine branches look soft or leave trails, or set it to 0
+  to disable the hint. The trees continue to update every frame.
 - **The add-on's own rays** under Ray Reconstruction: one AO ray and one sun shadow ray per pixel at the render size
   with temporal blue noise. On Maximum the game traces 4 AO rays per pixel at half size and 2 shadow rays per pixel; the same
   number of AO rays spread over every pixel gives per-pixel contact shadows, and one shadow ray saved 1.4 ms with no
@@ -122,8 +125,9 @@ on an RTX 5070 Ti, partly paid back by the denoisers and rays it replaces, so pa
   hardware-accelerated GPU scheduling (Windows graphics settings).
 - ELDEN RING (Steam), App Ver. 1.17.2 or 1.17.1 (shown on the title screen). Code patterns and offsets are version
   specific (see Limitations).
-- ReShade 6.9 **with full add-on support** (API 21). Use [6.9.1](https://reshade.me/) for the tested setup.
-  When upgrading from 0.4.1, replace the old `ReShade64.asi` too. ReShade 6.8 cannot load the new add-on.
+- [ReShade 6.9.1](https://reshade.me/) **with full add-on support** (API 21). Avoid 6.9.0. The
+  [6.9.1 patch](https://reshade.me/releases/10394-6-9) reverted a D3D12 change linked to flicker and
+  stutters in some games. ReShade 6.8 cannot load this add-on.
 - A way to load ReShade into the game without Easy Anti-Cheat. The scripts here use me3 profiles.
 - To build: Visual Studio 2022 or later (MSVC, C++20), CMake, Ninja, the Windows SDK (`fxc`, `dxc`), PowerShell 7,
   and the [NVIDIA DLSS SDK](https://github.com/NVIDIA/DLSS) (fetched by a script; not part of this repository).
@@ -220,7 +224,7 @@ records extra passes with native D3D12, and watches ray tracing calls (`dispatch
   vectors, the engine's dynamic resolution, upscaling and every post-processing fix, with addresses for
   `eldenring.exe` 2.7.1.0.
 - [`docs/raytracing.md`](docs/raytracing.md): how the game's ray tracing works (re-animation, refits, DXR
-  pipelines, denoisers), its cost, the refit schedule, and Ray Reconstruction (guides, raw signal, findings, next
+  pipelines, denoisers), its cost, the old refit schedule, and Ray Reconstruction (guides, raw signal, findings, next
   steps).
 - [`docs/handoff.md`](docs/handoff.md): the current state and working notes for picking the project up.
 
@@ -235,8 +239,8 @@ hooks, remote control), `src/dlss.*` (NGX wrapper, SR and RR), `src/render_scale
 - **Remote control** (dev builds): write a command into `remote.txt` next to the add-on, the answer appears in
   `remote.done` (`tools/remote.ps1 "<command>"`). Commands for screenshots (`capture`), motion-vector dumps (`mv`),
   bursts of both from the first draw of an effect (`burst <frames> <pipeline name part>`, e.g. the moment a jar
-  breaks), pass logs (`passlog`), the render scale (`scale`), presets, jitter, ray tracing switches (`rtskip`, `rtrefit`,
-  `rtdist`, `rtsamples`, `rtinfo`) and Ray Reconstruction (`rr`, `rrraw`, `rrpreset`, `rrdump`); see
+  breaks), pass logs (`passlog`), the render scale (`scale`), presets, jitter, ray tracing switches (`rtskip`,
+  `rtsamples`, `rtinfo`) and Ray Reconstruction (`rr`, `rrraw`, `rrpreset`, `rrdump`); see
   `OnReshadePresent` in `src/addon.cpp`.
 - `tools/ab_capture.ps1`: scripted comparison rounds with PresentMon frame-time logs; `tools/frames.py` turns the
   logs into the frame-rate columns above, and `tools/compare_crops.py` makes labeled 1:1 crop sheets like the

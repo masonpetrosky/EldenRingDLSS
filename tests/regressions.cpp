@@ -96,6 +96,42 @@ void CheckRestBlur() {
 }
 
 void CheckRrTransitions() {
+  Check(JitterPhases(1.0f, true, 0) == 32, "RR uses at least 32 positions at native size");
+  Check(JitterPhases(0.67f, true, 0) == 32, "RR uses at least 32 positions at Quality");
+  Check(JitterPhases(0.5f, true, 0) == 32 && JitterPhases(0.33f, true, 0) == 64, "RR jitter scaling");
+  Check(JitterPhases(1.0f, false, 0) == 0 && JitterPhases(0.67f, false, 0) == 18, "SR jitter unchanged");
+  Check(JitterPhases(1.0f, true, 8) == 8, "allow the eight-position RR control in tests");
+  Check(GuideExtent(2560, 1440) != GuideExtent(1440, 2560), "guide dimensions include both axes");
+  Check(FoliageStrength(1.0f, 0) == 1.0f && FoliageStrength(0.75f, 6) == 0.75f, "RR F accepts the hint");
+  Check(FoliageStrength(1.0f, 5) == 0 && FoliageStrength(1.0f, 4) == 0, "skip hints on older models");
+  Check(FoliageStrength(-1, 6) == 0 && FoliageStrength(1.2f, 6) == 1 && FoliageStrength(NAN, 6) == 0,
+        "invalid mask strengths cannot reach NGX");
+  GuideSubmissions tracker;
+  CmdData lighting, taa;
+  lighting.guide_extent = GuideExtent(2560, 1440);
+  taa.has_taa = true;
+  taa.rr_extent = lighting.guide_extent;
+  Check(tracker.Submit(lighting, 5) && tracker.Submit(taa, 5), "RR follows the lighting list");
+  Check(!tracker.Submit(taa, 5), "never count a guide twice");
+  taa.rr_extent = GuideExtent(1920, 1080);
+  Check(tracker.Submit(lighting, 5) && !tracker.Submit(taa, 5), "detect a different viewport");
+  taa.rr_extent = 0;
+  Check(tracker.Submit(lighting, 5) && tracker.Submit(taa, 5) && !tracker.pending, "SR consumes the frame");
+  taa.guide_extent = taa.rr_extent = lighting.guide_extent;
+  Check(tracker.Submit(taa, 5) && tracker.matched == 2 && tracker.missing == 2, "same list and submission counts");
+  const auto extent = lighting.guide_extent;
+  Check(tracker.Ready(extent, 6) && !tracker.Ready(extent, 8), "expire stale guides after a loading gap");
+  tracker.Reset();
+  Check(!tracker.Ready(extent, 6), "expire guides after a device reset");
+  taa.rr_extent = 0;
+  Check(tracker.Submit(taa, 7) && !tracker.Ready(extent, 8), "one pair does not warm up RR");
+  Check(tracker.Submit(taa, 8) && tracker.Ready(extent, 9), "two consecutive pairs warm up RR");
+  taa.guide_extent = GuideExtent(1920, 1080);
+  Check(tracker.Submit(taa, 9) && !tracker.Ready(extent, 10) && !tracker.Ready(taa.guide_extent, 10),
+        "a viewport change requires fresh guides");
+  Check(tracker.Submit(taa, 14) && !tracker.Ready(taa.guide_extent, 15), "a loading gap breaks the streak");
+  taa.guide_extent = 0;
+  Check(tracker.Submit(taa, 15) && !tracker.Ready(0, 16), "missing guides never qualify");
   g_config.enabled = true;
   g_config.ray_reconstruction = true;
   g_config.render_scale = 0.5f;
@@ -150,6 +186,34 @@ void CheckRrTransitions() {
   g_rt_raw = true;
   Check(RawMode() == 2, "explicit development raw override should remain available");
   g_rt_raw = false;
+}
+
+void CheckRayBindings() {
+  using namespace erdlss::rt_pipeline;
+  using erdlss::ShadowRayGen;
+  Bindings a, b;
+  ShaderId out{};
+  for (size_t i = 0; i < a.shadow.size(); ++i) {
+    a.shadow[i].fill(static_cast<uint8_t>(i + 1));
+    b.shadow[i].fill(static_cast<uint8_t>(i + 20));
+  }
+  a.ao.fill(10);
+  b.ao.fill(11);
+  constexpr auto temporal = ShadowRayGen::kPortAoTemporal;
+  Check(!a.Replacement(a.shadow[0].data(), temporal, out.data()), "unbound rays stay native");
+  a.valid = b.valid = true;
+  Check(a.Replacement(a.shadow[0].data(), temporal, out.data()) && out == a.shadow[4], "current pipeline redirects");
+  Check(!a.Replacement(out.data(), temporal, out.data()), "no repeated redirect");
+  Check(!b.Replacement(a.shadow[0].data(), temporal, out.data()), "ignore an unrelated pipeline");
+  b.shadow[0] = a.shadow[0];
+  Check(b.Replacement(a.shadow[0].data(), temporal, out.data()) && out == b.shadow[4],
+        "same game identifier selects the currently bound replacement");
+  Check(a.IsGameAo(a.ao.data()) && !b.IsGameAo(a.ao.data()), "only the matching pipeline can skip native AO");
+  Check(!a.Replacement(a.ao.data(), temporal, out.data()), "never replace AO with a shadow shader");
+  Check(!a.Replacement(a.shadow[0].data(), static_cast<ShadowRayGen>(-1), out.data()), "invalid shader variant");
+  a.Bind(nullptr);
+  Check(!a.valid && !a.IsGameAo(a.ao.data()), "unbinding clears AO selection");
+  Check(!CmdData{}.rays.valid, "reset command lists cannot inherit ray bindings");
 }
 
 void CheckRayTableAddresses() {
@@ -301,6 +365,12 @@ void CheckGpuWrappers(const std::wstring& sdk_dir) {
                                       FeatureRenderSize(2160, 1080, scale), scale, rr ? 0 : 13, true, false, rr);
       std::printf("%.2f %s: %s\n", scale, rr ? "RR" : "SR", dlss.status().c_str());
       Check(created, dlss.status().c_str());
+      if (rr) {
+        Check(!dlss.accepts(dlss.feature_render_width() - 1, dlss.feature_render_height()),
+              "RR refuses a different input width");
+        Check(!dlss.accepts(dlss.feature_render_width(), dlss.feature_render_height() - 1),
+              "RR refuses a different input height");
+      }
       Check(dlss.feature_rr() == rr && dlss.accepts(EngineRenderSize(3840, scale), EngineRenderSize(2160, scale)),
             "feature must accept the requested render size");
       Check(std::fabs(std::clamp(scale, dlss.min_scale(), dlss.max_scale()) - scale) < 0.002f,
@@ -870,6 +940,7 @@ int wmain(int argc, wchar_t** argv) {
     CheckRestBlur();
     CheckWeatherParticles();
     CheckRrTransitions();
+    CheckRayBindings();
     CheckRayTableAddresses();
     CheckResourceDestruction();
     CheckScaleTransitions();

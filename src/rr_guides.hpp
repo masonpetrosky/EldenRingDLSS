@@ -1,5 +1,5 @@
 // DLSS Ray Reconstruction's guide buffers (rr_guides.hlsl): world normals with roughness, diffuse and specular
-// albedo, drawn from the game's G-buffer at the sun light pass, where the G-buffer is complete and bound for reading
+// albedo and their matching hardware depth, drawn from the game's G-buffer at the sun light pass, where the G-buffer is complete and bound for reading
 // (its textures may hold other data by the time of the TAA). Native D3D12 like the stretch passes; leaves the
 // command list's state changed (descriptor heap, root signature, pipeline, render targets, viewport, scissor).
 // SPDX-License-Identifier: MIT
@@ -34,6 +34,7 @@ class RrGuides {
   ID3D12Resource* normal_roughness() const { return targets_[0]; }
   ID3D12Resource* diffuse_albedo() const { return targets_[1]; }
   ID3D12Resource* specular_albedo() const { return targets_[2]; }
+  ID3D12Resource* depth() const { return targets_[3]; }
   bool ready() const { return pso_ != nullptr; }
   const std::string& status() const { return status_; }
 
@@ -45,10 +46,11 @@ class RrGuides {
   ID3D12RootSignature* rs_ = nullptr;
   ID3D12PipelineState* pso_ = nullptr;
   ID3D12DescriptorHeap* srv_heap_ = nullptr;
-  ID3D12DescriptorHeap* rtv_heap_ = nullptr;  // 3 RTVs, made with the targets
+  ID3D12DescriptorHeap* rtv_heap_ = nullptr;  // 4 RTVs, made with the targets
   uint32_t srv_increment_ = 0, rtv_increment_ = 0;
   uint32_t next_ = 0;
-  ID3D12Resource* targets_[3] = {};  // R16G16B16A16_FLOAT, R8G8B8A8_UNORM, R8G8B8A8_UNORM
+  static constexpr uint32_t kTargetCount = 4;
+  ID3D12Resource* targets_[kTargetCount] = {};
   uint32_t width_ = 0, height_ = 0;
   std::string status_ = "not initialized";
 };

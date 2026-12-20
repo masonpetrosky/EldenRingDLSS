@@ -265,11 +265,10 @@ if ($Round -eq 'sharpen') {
   Send 'dlss off' 2.0; Send 'capture show_taa'; LogFrames 'show_taa'
   Send 'dlss on'; Send 'scale 0.5' 5.0; Send 'scale'
 } elseif ($Round -eq 'showcasert') {
-  # The showcase's ray tracing baseline: the game's TAA with the add-on's refit schedule off (every structure refit
-  # every frame, as the game does), then on, then DLSS at 0.50. Restores the default schedule (rtdist 20 50, rtrefit 2).
-  Send 'dlss on'; Send 'scale 1' 5.0; Send 'dlss off'; Send 'rtdist 0'; Send 'rtrefit 1' 3.0
+  # Vegetation follows every game update in both runs. Record an A/A control before changing scale.
+  Send 'dlss on'; Send 'scale 1' 5.0; Send 'dlss off' 3.0
   Send 'capture showrt_vanilla'; LogFrames 'showrt_vanilla'
-  Send 'rtdist 20 50'; Send 'rtrefit 2' 3.0; LogFrames 'showrt_taa'
+  Send 'rtinfo' 3.0; LogFrames 'showrt_taa'; Send 'rtinfo'
   Send 'dlss on'; Send 'scale 0.5' 5.0; Send 'scale'; LogFrames 'showrt_dlss50'
 } elseif ($Round -eq 'rrshow') {
   $ini = Get-Content (Join-Path $Folder 'EldenRingDLSS.ini') -ErrorAction SilentlyContinue
@@ -291,9 +290,9 @@ if ($Round -eq 'sharpen') {
     $state[$key] = if ($ini -match "^$key=0") { 'off' } else { 'on' }
   }
   Send 'dlss on'; Send 'scale 1' 5.0; Send 'dlss off'; Send 'wind off'; Send 'npc off'; Send 'objblur off'
-  Send 'reflex off'; Send 'ca on'; Send 'rtdist 0'; Send 'rtrefit 1' 3.0
+  Send 'reflex off'; Send 'ca on' 3.0
   Send 'capture vanilla'; LogFrames 'vanilla'
-  Send 'rtdist 20 50'; Send 'rtrefit 2'; Send "wind $($state.WindMotion)"; Send "npc $($state.NpcMotion)"
+  Send "wind $($state.WindMotion)"; Send "npc $($state.NpcMotion)"
   Send "objblur $($state.ObjectBlur)"; Send "reflex $($state.Reflex)"; Send "ca $($state.ChromaticAberration)"
   Send 'dlss on'; Send 'scale 0.5' 5.0; Send 'scale'
 } elseif ($Round -eq 'perf') {

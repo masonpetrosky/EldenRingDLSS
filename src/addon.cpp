@@ -56,6 +56,7 @@
 #include "tree_dump.hpp"
 #include "water_ssr.hpp"
 #include "wind.hpp"
+#include "foliage.hpp"
 #include "wind_port.hpp"
 
 extern "C" __declspec(dllexport) const char* NAME = "Elden Ring DLSS";
@@ -123,6 +124,7 @@ struct PendingEdit {
 
 struct __declspec(uuid("2b0f6a0e-6a47-4c2b-9d2a-5b3c6a1f9e11")) CmdData {
   pipeline current = {0};
+  erdlss::rt_pipeline::Bindings rays;
   Pass pass = Pass::kOther;
   int scene_attempts = 0;
   bool scene_valid = false;
@@ -141,7 +143,9 @@ struct __declspec(uuid("2b0f6a0e-6a47-4c2b-9d2a-5b3c6a1f9e11")) CmdData {
   // The kind of list: the pipeline of its first draw or dispatch (one engine job records one list).
   uint64_t signature = 0;
   bool signed_ = false;
+  bool wind_coverage = false;
   bool has_taa = false;  // the TAA was recorded here
+  uint64_t guide_extent = 0, rr_extent = 0;  // scene size written / consumed by this list
   uint64_t first_target = 0;  // the texture the first draw drew into (part of the signature)
   int kind_state = -1;        // the kind's state (KindState) when the list was signed, for the logs
   bool has_ui = false;        // the final UI composite was recorded here: the frame's last list
@@ -166,11 +170,6 @@ struct __declspec(uuid("2b0f6a0e-6a47-4c2b-9d2a-5b3c6a1f9e11")) CmdData {
   uint32_t prof_draws = 0;
   int prof_kind = 0;
   uint64_t prof_pipeline = 0;
-  uint32_t rt_group = 0;  // ray tracing: refits recorded so far in this list (the animation dispatches before one belong to it)
-  bool rt_group_keep = false;  // the current group animates a skinned character: refit it every frame
-  // The current group's animation dispatches ran or were skipped; its refit follows them (refitting vertices the
-  // animation did not write this frame made leaf shadows pop).
-  bool rt_group_animated = false, rt_group_anim_skipped = false;
 };
 
 struct Config {
@@ -204,6 +203,7 @@ struct Config {
   // Ported path: SpeedTree trees and shrubs through the stream-output path, with last frame's tree wind rebuilt on the
   // GPU (tree_wind.hlsl); WindTreeCapacity is its millions of streamed vertices per frame.
   bool wind_trees = false;
+  std::atomic<float> rr_foliage{1.0f};
   std::atomic<int> wind_tree_distance{0};  // metres from the camera, 0 = unlimited
   // DLSS Ray Reconstruction instead of super resolution (docs/raytracing.md): it denoises the game's ray traced
   // shadows and AO itself (the game's denoiser passes its input through while RR runs) and upscales.
@@ -366,8 +366,45 @@ bool g_stretch_inputs = true;                 // development (remote "stretch on
 // Ray Reconstruction (MakeRrGuides, ReplaceTaa): its guide buffers, drawn at the sun light pass, and whether the last
 // TAA ran it (the game's ray tracing denoiser passes its input through meanwhile).
 erdlss::RrGuides g_rr_guides;
+erdlss::AoUpscale g_ao_upscale;
+bool g_ao_upscale_failed = false;
 bool g_rr_guides_failed = false;
 std::atomic<uint64_t> g_guides_frame{0}, g_guides_runs{0};
+std::atomic<uint64_t> g_guide_extent{0};
+constexpr uint64_t GuideExtent(uint32_t width, uint32_t height) {
+  return (uint64_t{width} << 32) | height;
+}
+// Lighting and TAA can be recorded in parallel across a Present. Check the actual
+// submission order. Each TAA consumes the guides preceding it on the game's graphics queue.
+struct GuideSubmissions {
+  std::atomic<uint64_t> pending{0}, matched{0}, missing{0};
+  // A loading screen or a resolution change can leave textures from the old view alive.
+  // Require two consecutive lighting/TAA pairs on the queue before denoising a new view.
+  std::atomic<uint64_t> last{0}, ready{0}, submitted_at{0};
+  void Reset() {
+    pending = last = ready = submitted_at = 0;
+  }
+  bool Ready(uint64_t extent, uint64_t frame) const {
+    return extent != 0 && ready.load() == extent && submitted_at.load() + 2 >= frame;
+  }
+  bool Submit(const CmdData& data, uint64_t frame) {
+    if (data.guide_extent) pending = data.guide_extent;
+    if (!data.has_taa) return true;
+    const uint64_t actual = pending.exchange(0);
+    const uint64_t previous = last.exchange(actual);
+    const uint64_t previous_at = submitted_at.exchange(frame);
+    ready = previous == actual && previous_at + 2 >= frame ? actual : 0;
+    if (data.rr_extent == 0) return true;
+    if (data.rr_extent != actual) {
+      ++missing;
+      return false;
+    }
+    ++matched;
+    return true;
+  }
+};
+GuideSubmissions g_guide_submissions;
+std::atomic<uint64_t> g_guide_late{0};  // TAA recorded on a different Present counter
 std::atomic<bool> g_rr_active{false};
 std::atomic<uint64_t> g_rr_last_frame{0};
 std::atomic<float> g_rr_scale{1.0f};
@@ -382,10 +419,6 @@ std::atomic<uint64_t> g_taa_source{0};
 // Command list kinds: the pipeline name of each signature, for logs.
 std::mutex g_kind_names_mutex;
 std::unordered_map<uint64_t, std::string> g_kind_names;
-// The main camera's position (SC_CameraPos) from the last accepted scene constants, for the ray tracing refit schedule.
-std::mutex g_camera_mutex;
-float g_camera_pos[3] = {0, 0, 0};
-bool g_camera_valid = false;
 std::atomic<uint64_t> g_post_fixes{0};        // corrected passes, for the overlay and logs
 // The engine records its jobs' command lists in parallel, so the passes after the TAA are mostly in other lists,
 // recorded at the same time. Their order shows when they are submitted: every list submitted after the TAA's in a
@@ -510,6 +543,13 @@ std::atomic<bool> g_reset{true};
 std::atomic<bool> g_recreate{false};
 
 // DLSS writes here (it needs a UAV); the result is then copied into the game's TAA render target.
+erdlss::foliage::Hint g_foliage;  // under g_dlss_mutex
+std::atomic<uint64_t> g_hint_frames{0};
+
+// DLSS 310.9.16 uses F for the default RR model. Older RR presets do not support the mask.
+float FoliageStrength(float strength, int preset) {
+  return (preset == 0 || preset == 6) && std::isfinite(strength) ? std::clamp(strength, 0.0f, 1.0f) : 0.0f;
+}
 resource g_output = {0};
 uint32_t g_output_width = 0, g_output_height = 0;
 format g_output_format = format::unknown;
@@ -722,6 +762,7 @@ void LoadConfig() {
   g_config.wind_mode = ReadInt(L"WindMode", 1) == 0 ? 0 : 1;
   g_config.wind_prepass = ReadInt(L"WindPrepass", 0) != 0;
   g_config.wind_trees = ReadInt(L"WindTrees", 1) != 0;
+  g_config.rr_foliage = FoliageStrength(ReadFloat(L"RrFoliageStability", 1.0f), 0);
   g_config.wind_tree_distance = std::clamp(ReadInt(L"WindTreeDistance", 0), 0, 500);
   g_config.npc_motion = ReadInt(L"NpcMotion", 0) != 0;
   g_config.object_blur = ReadInt(L"ObjectBlur", 0) != 0;
@@ -758,6 +799,7 @@ void SaveConfig() {
   WriteInt(L"WindMode", g_config.wind_mode);
   WriteInt(L"WindPrepass", g_config.wind_prepass);
   WriteInt(L"WindTrees", g_config.wind_trees);
+  WriteFloat(L"RrFoliageStability", g_config.rr_foliage.load());
   WriteInt(L"WindTreeDistance", g_config.wind_tree_distance);
   WriteInt(L"NpcMotion", g_config.npc_motion);
   WriteInt(L"ObjectBlur", g_config.object_blur);
@@ -905,6 +947,8 @@ std::string Describe(device* dev, resource res) {
 // --- DLSS --------------------------------------------------------------------------------------------------
 
 void RetireOutput() {
+  if (g_foliage.coverage != 0)
+    g_foliage.ReleaseTextures(g_device.load(), [](resource r) { g_retired.push_back({r, g_frame.load()}); });
   if (g_output != 0) g_retired.push_back({g_output, g_frame.load()});
   g_output = {0};
   g_output_width = g_output_height = 0;
@@ -1008,15 +1052,23 @@ bool CopyToReadback(command_list* cmd_list, resource res, uint64_t frame, const 
                     resource_usage state = resource_usage::shader_resource) {
   device* const dev = cmd_list->get_device();
   const resource_desc d = dev->get_resource_desc(res);
-  const uint32_t bpp = format_row_pitch(d.texture.format, 1);
-  const uint32_t row_pitch = (d.texture.width * bpp + 255) & ~255u;
+  // Plane zero of a depth/stencil texture can have a different pitch from the combined format.
+  const auto desc = reinterpret_cast<ID3D12Resource*>(res.handle)->GetDesc();
+  D3D12_PLACED_SUBRESOURCE_FOOTPRINT layout{};
+  UINT rows = 0;
+  UINT64 bytes = 0;
+  reinterpret_cast<ID3D12Device*>(dev->get_native())->GetCopyableFootprints(
+      &desc, 0, 1, 0, &layout, &rows, &bytes, nullptr);
+  if (d.texture.width == 0 || rows != d.texture.height || !bytes || bytes % d.texture.width != 0) return false;
+  const uint32_t bpp = static_cast<uint32_t>(bytes / d.texture.width);
+  const uint32_t row_pitch = layout.Footprint.RowPitch;
   resource buffer = {0};
   if (!dev->create_resource(resource_desc(static_cast<uint64_t>(row_pitch) * d.texture.height, memory_heap::readback,
                                           resource_usage::copy_dest),
                             nullptr, resource_usage::copy_dest, &buffer))
     return false;
   cmd_list->barrier(res, state, resource_usage::copy_source);
-  cmd_list->copy_texture_to_buffer(res, 0, nullptr, buffer, 0, row_pitch / bpp, d.texture.height);
+  cmd_list->copy_texture_to_buffer(res, 0, nullptr, buffer, 0, d.texture.width, d.texture.height);
   cmd_list->barrier(res, resource_usage::copy_source, state);
   g_dumps.push_back({buffer, d.texture.width, d.texture.height, row_pitch, bpp, d.texture.format, frame, name});
   return true;
@@ -1024,6 +1076,8 @@ bool CopyToReadback(command_list* cmd_list, resource res, uint64_t frame, const 
 
 // Called at the TAA draw while a dump is pending; copies once per frame.
 void DumpTaaInputs(command_list* cmd_list) {
+  // Match the lock order of RR evaluation and device teardown.
+  std::lock_guard dlss_lock(g_dlss_mutex);
   std::lock_guard lock(g_dump_mutex);
   const uint64_t frame = g_frame.load();
   if (g_dump_remaining.load() <= 0 || frame == g_dump_last) return;
@@ -1053,7 +1107,6 @@ void DumpTaaInputs(command_list* cmd_list) {
   }
   {
     // The vegetation mask as DLSS saw it in the previous frame (it stays in the unordered-access state between frames).
-    std::lock_guard dlss_lock(g_dlss_mutex);
     if (g_mask != 0 && g_config.vegetation_mask > 0.0f)
       CopyToReadback(cmd_list, g_mask, frame, g_dump_name + "_mask" + suffix, resource_usage::unordered_access);
   }
@@ -1098,7 +1151,8 @@ std::string WriteDumps(command_queue* queue, bool rr) {
     g_device.load()->destroy_resource(r.buffer);
   }
   g_dumps.clear();
-  if (rr) return "saved " + std::to_string(saved) + " of 4 RR buffers as shots/" + g_dump_name + "_*.bin";
+  if (rr) return "saved " + std::to_string(saved) + " buffers (RR inputs, TAA depth and any mask diagnostics) as shots/" +
+                 g_dump_name + "_*.bin";
   return "saved " + std::to_string(frames) + " frames (" + std::to_string(stencils) + " with stencil, " +
          std::to_string(masks) + " with mask) as shots/" +
          g_dump_name + "_mv_NN.bin";
@@ -1235,7 +1289,7 @@ bool BuildMask(command_list* cmd_list, resource stencil, uint32_t width, uint32_
 
 // The engine's render size for a scale, before it renders at it: its dynamic resolution rounds to multiples of 4
 // pixels, the width to 8 under a condition (0x141A54AA0; with ray tracing on, 58% gave 2224 wide, not 2228). An
-// estimate: the feature is recreated only when the real size differs by more than kRenderSizeSlack.
+// estimate for SR and for negotiating the new size. RR then needs an exact match.
 constexpr uint32_t kRenderSizeSlack = 16;
 uint32_t EngineRenderSize(uint32_t size, float scale) {
   return std::min(size, 4 * static_cast<uint32_t>(std::floor(size * scale / 4.0f + 0.5f)));
@@ -1251,6 +1305,14 @@ uint32_t FeatureRenderSize(uint32_t size, uint32_t input, float scale) {
   // Honor the game's rounding near the requested size. A transitional frame at the old scale must not cap the
   // new feature there, or ApplyRenderScale can never reach a larger requested scale.
   return AtRequestedRenderSize(size, input, scale) ? std::max(want, input) : want;
+}
+
+// DLSS-RR Integration Guide 3.6 recommends at least 32 jitter positions, including DLAA.
+// Zero restores the game's eight-position loop for ordinary native rendering.
+uint32_t JitterPhases(float scale, bool rr, uint32_t override_phases) {
+  if (!rr && scale >= 1.0f) return 0;
+  if (override_phases != 0) return override_phases;
+  return std::clamp(static_cast<uint32_t>(std::ceil(8.0f / (scale * scale))), rr ? 32u : 9u, 64u);
 }
 
 // The jitter in the scene constants comes from the latest scene draw, recorded in another command list, and was the
@@ -2003,22 +2065,24 @@ bool ReplaceTaa(command_list* cmd_list, CmdData& data, const float screen[2]) {
     return PassThroughTaa(cmd_list, data, color, target, motion, jitter_x, jitter_y, width, height, in_width, in_height);
   auto* const native = reinterpret_cast<ID3D12GraphicsCommandList*>(cmd_list->get_native());
   if (!EnsureOutput(dev, width, height, td.texture.format)) return false;
-  const bool game_exposure = g_config.game_exposure && EnsureExposure(dev);
-  const uint32_t create_w = FeatureRenderSize(width, in_width, g_config.render_scale);
-  const uint32_t create_h = FeatureRenderSize(height, in_height, g_config.render_scale);
   const bool render_settled = AtRequestedRenderSize(width, in_width, g_config.render_scale) &&
                               AtRequestedRenderSize(height, in_height, g_config.render_scale);
-  // Ray Reconstruction once its guides exist (drawn at the light pass earlier in the frame).
-  // and the game's ray tracing is on.
+  // The lighting list can be recorded one Present earlier. Verify its actual order at submission.
   const bool want_rr = g_config.ray_reconstruction && g_dlss.rr_available() && g_guides_frame.load() != 0 &&
                        g_guides_frame.load() + 1 >= g_frame.load() && !g_rr_guides_failed &&
                        g_rr_guides.normal_roughness() != nullptr && g_rr_guides.diffuse_albedo() != nullptr &&
-                       g_rr_guides.specular_albedo() != nullptr && RayTracingActive();
+                       g_rr_guides.specular_albedo() != nullptr && g_rr_guides.depth() != nullptr && RayTracingActive();
+  // Section 3.3 of the RR guide excludes dynamic input sizes. Wait out viewport changes,
+  // then recreate at the exact dimensions the engine selected, including its rounding.
+  const bool game_exposure = !want_rr && g_config.game_exposure && EnsureExposure(dev);
+  const bool auto_exposure = !want_rr && !game_exposure;
+  const uint32_t create_w = want_rr && render_settled ? in_width : FeatureRenderSize(width, in_width, g_config.render_scale);
+  const uint32_t create_h = want_rr && render_settled ? in_height : FeatureRenderSize(height, in_height, g_config.render_scale);
   if (g_dlss.has_feature() && (g_dlss.feature_rr() != want_rr || g_dlss.feature_width() != width ||
                                g_dlss.feature_height() != height ||
                                g_dlss.feature_scale() != g_config.render_scale || !g_dlss.feature_hdr() ||
-                               g_dlss.feature_auto_exposure() == game_exposure ||
-                               (render_settled && (in_width < width || in_height < height) &&
+                               g_dlss.feature_auto_exposure() != auto_exposure ||
+                               (render_settled && (want_rr || in_width < width || in_height < height) &&
                                 (!g_dlss.accepts(in_width, in_height) ||
                                  g_dlss.feature_render_width() > in_width + kRenderSizeSlack ||
                                  g_dlss.feature_render_height() > in_height + kRenderSizeSlack)))) {
@@ -2028,7 +2092,7 @@ bool ReplaceTaa(command_list* cmd_list, CmdData& data, const float screen[2]) {
   if (!g_dlss.has_feature()) {
     const bool created =
         g_dlss.Create(native, width, height, create_w, create_h, g_config.render_scale,
-                      want_rr ? g_rr_preset.load() : g_config.preset, true, !game_exposure, want_rr);
+                      want_rr ? g_rr_preset.load() : g_config.preset, true, auto_exposure, want_rr);
     RestoreState(cmd_list, data);
     if (!created) {
       PauseDlss();
@@ -2044,12 +2108,18 @@ bool ReplaceTaa(command_list* cmd_list, CmdData& data, const float screen[2]) {
   }
   // E.g. the frame after the feature was created, before the engine follows the render scale, or the first frames
   // after a loading screen.
-  if (!g_dlss.accepts(in_width, in_height)) {
+  if (!g_dlss.accepts(in_width, in_height) ||
+      (want_rr && (g_guide_extent.load() != GuideExtent(in_width, in_height) ||
+                   !g_guide_submissions.Ready(GuideExtent(in_width, in_height), g_frame.load())))) {
     g_scale_requested = g_frame.load();
+    if (want_rr) {
+      g_rr_active = false;
+      g_reset = true;
+    }
     return false;
   }
   if (game_exposure) UploadExposure(cmd_list, scene.exposure);
-  const bool masked = g_config.vegetation_mask > 0.0f &&
+  const bool masked = !want_rr && g_config.vegetation_mask > 0.0f &&
                       BuildMask(cmd_list, BoundResource(cmd_list, shader_stage::pixel, 5) /* g_StencilTex */, width,
                                 height);
 
@@ -2060,11 +2130,21 @@ bool ReplaceTaa(command_list* cmd_list, CmdData& data, const float screen[2]) {
   in.output = reinterpret_cast<ID3D12Resource*>(g_output.handle);
   in.exposure = game_exposure && !g_dlss.feature_rr() ? reinterpret_cast<ID3D12Resource*>(g_exposure.handle) : nullptr;
   if (g_dlss.feature_rr()) {
+    in.depth = g_rr_guides.depth();
     in.normal_roughness = g_rr_guides.normal_roughness();
     in.diffuse_albedo = g_rr_guides.diffuse_albedo();
     in.specular_albedo = g_rr_guides.specular_albedo();
-  }
-  if (g_dlss.feature_rr()) {
+    const float hint = FoliageStrength(g_config.rr_foliage.load(), g_rr_preset.load());
+    if (hint > 0 && data.wind_coverage &&
+        g_foliage.EnsureHint(dev, in_width, in_height, [](resource r) { g_retired.push_back({r, g_frame.load()}); })) {
+      const resource stencil = BoundResource(cmd_list, shader_stage::pixel, 5);
+      erdlss::Marker(native, L"ERDLSS RR responsivity");
+      if (g_foliage.Record(cmd_list, motion, stencil, hint)) {
+        ++g_hint_frames;
+        in.responsivity = reinterpret_cast<ID3D12Resource*>(g_foliage.hint.handle);
+        RestoreState(cmd_list, data);
+      }
+    }
     std::lock_guard dump_lock(g_dump_mutex);
     if (!g_rr_dump_name.empty()) {
       const uint64_t frame = g_frame.load();
@@ -2077,6 +2157,21 @@ bool ReplaceTaa(command_list* cmd_list, CmdData& data, const float screen[2]) {
       CopyToReadback(cmd_list, resource{reinterpret_cast<uint64_t>(in.specular_albedo)}, frame, n + "_specular",
                      resource_usage::shader_resource_non_pixel);
       CopyToReadback(cmd_list, color, frame, n + "_color");
+      CopyToReadback(cmd_list, resource{reinterpret_cast<uint64_t>(in.depth)}, frame, n + "_depth",
+                     resource_usage::shader_resource_non_pixel);
+      CopyToReadback(cmd_list, depth, frame, n + "_taadepth");
+      if (in.responsivity) {
+        CopyToReadback(cmd_list, g_foliage.hint, frame, n + "_responsivity");
+        CopyToReadback(cmd_list, g_foliage.coverage, frame, n + "_coverage", resource_usage::render_target);
+        const resource stencil = BoundResource(cmd_list, shader_stage::pixel, 5);
+        if (stencil != 0) CopyToReadback(cmd_list, stencil, frame, n + "_stencil");
+      }
+      if (CopyToReadback(cmd_list, motion, frame, n + "_mv")) {
+        g_dumps.back().note = std::to_string(in_width) + " " + std::to_string(in_height) + " " +
+                              std::to_string(jitter_x) + " " + std::to_string(jitter_y) + " " +
+                              std::to_string(frame) + " " + std::to_string(g_guides_frame.load()) + " " +
+                              (in.responsivity ? std::to_string(hint) : "0");
+      }
       g_rr_dump_name.clear();
     }
   }
@@ -2095,6 +2190,8 @@ bool ReplaceTaa(command_list* cmd_list, CmdData& data, const float screen[2]) {
   in.frame_time_ms = g_frame_time_ms.load();
   erdlss::Marker(native, L"ERDLSS DLSS");
   const bool ok = g_dlss.Evaluate(native, in);
+  if (in.responsivity != nullptr)
+    cmd_list->barrier(g_foliage.hint, resource_usage::shader_resource, resource_usage::unordered_access);
   if (masked) cmd_list->barrier(g_mask, resource_usage::shader_resource, resource_usage::unordered_access);
   RestoreState(cmd_list, data);
   if (!ok) {
@@ -2108,6 +2205,10 @@ bool ReplaceTaa(command_list* cmd_list, CmdData& data, const float screen[2]) {
     return false;
   }
   rr_evaluation.Complete(g_dlss.feature_rr());
+  if (g_dlss.feature_rr()) {
+    data.rr_extent = GuideExtent(in_width, in_height);
+    if (g_guides_frame.load() != g_frame.load()) ++g_guide_late;
+  }
 
   cmd_list->barrier(g_output, resource_usage::unordered_access, resource_usage::copy_source);
   cmd_list->barrier(target, resource_usage::render_target, resource_usage::copy_dest);
@@ -2488,6 +2589,16 @@ void OnDestroyDevice(device* dev) {
   g_tree_end = 0;
   g_tree_dump.Shutdown();
   if (nvidia) g_dlss.Shutdown();
+  g_foliage.Shutdown(dev);
+  g_rr_guides.Shutdown();
+  g_rr_guides_failed = false;
+  g_guide_submissions.Reset();
+  g_guides_frame = 0;
+  g_guide_extent = 0;
+  g_ao_upscale.Shutdown();
+  g_ao_upscale_failed = false;
+  g_stretch.Shutdown();
+  g_stretch_failed = false;
   g_fg.Shutdown();  // after DLSS: Streamline's shutdown ends NGX
   g_device = nullptr;
 }
@@ -2975,6 +3086,10 @@ void OnInitPipeline(device* dev, pipeline_layout layout, uint32_t count, const p
   if (dev != g_device) return;
   bool material = false;
   for (uint32_t i = 0; i < count; ++i) {
+    if (subobjects[i].type == pipeline_subobject_type::shader_groups && subobjects[i].count != 0) {
+      erdlss::rt_pipeline::Initialize(reinterpret_cast<ID3D12StateObject*>(p.handle));
+      return;
+    }
     if (subobjects[i].type != pipeline_subobject_type::vertex_shader) continue;
     const auto* vs = static_cast<const shader_desc*>(subobjects[i].data);
     std::string name = MaterialName(vs);
@@ -3041,10 +3156,16 @@ void OnBindIndexBuffer(command_list* cmd_list, resource buffer, uint64_t offset,
       buffer != 0 ? reinterpret_cast<ID3D12Resource*>(buffer.handle)->GetGPUVirtualAddress() + offset : 0;
 }
 
-void OnBindPipeline(command_list* cmd_list, pipeline_stage, pipeline p) {
+void OnBindPipeline(command_list* cmd_list, pipeline_stage stages, pipeline p) {
   auto* const data = cmd_list->get_private_data<CmdData>();
   if (data == nullptr) return;
   data->current = p;
+  if (stages == pipeline_stage::all_ray_tracing) {
+    data->rays.Bind(reinterpret_cast<ID3D12StateObject*>(p.handle));
+    data->pass = Pass::kOther;
+    return;
+  }
+  data->rays.valid = false;
   std::shared_lock lock(g_pipeline_mutex);
   const auto it = g_pipelines.find(p.handle);
   data->pass = it == g_pipelines.end() ? Pass::kOther : it->second;
@@ -3693,7 +3814,30 @@ void MergeWind(command_list* cmd_list, const CmdData& data) {
 }
 
 // Writes the streamed vegetation's motion into the TAA's motion texture, then puts the TAA draw's state back.
-void ResolveWind(command_list* cmd_list, const CmdData& data) {
+// Return a second render target for the motion resolve only when the native-size
+// RR pass can use it. Any failure leaves the regular wind path intact.
+D3D12_CPU_DESCRIPTOR_HANDLE PrepareFoliage(command_list* cmd, uint32_t& width, uint32_t& height) {
+  if (FoliageStrength(g_config.rr_foliage.load(), g_rr_preset.load()) <= 0 || !RrProcessingActive() ||
+      !g_config.wind_trees || !g_config.wind_motion)
+    return {};
+  std::lock_guard lock(g_dlss_mutex);
+  if (g_output == 0 || g_foliage.failed) return {};
+  device* dev = cmd->get_device();
+  if (g_foliage.coverage == 0 && !g_foliage.Init(dev, g_output_width, g_output_height)) {
+    g_foliage.Shutdown(dev);
+    g_foliage.failed = true;
+    Log(reshade::log::level::warning, "Could not create the foliage pass. Continuing without the RR mask.");
+    return {};
+  }
+  width = g_foliage.width;
+  height = g_foliage.height;
+  return {g_foliage.rtv.handle};
+}
+
+void ResolveWind(command_list* cmd_list, CmdData& data) {
+  // Acquire the DLSS lock before the resource cache lock. Initialization can create resources.
+  uint32_t mask_w = 0, mask_h = 0;
+  auto coverage = PrepareFoliage(cmd_list, mask_w, mask_h);
   std::unique_lock resource_lock(g_resource_cache_mutex);
   device* const dev = cmd_list->get_device();
   auto* const state = cmd_list->get_private_data<state_tracking>();
@@ -3729,9 +3873,19 @@ void ResolveWind(command_list* cmd_list, const CmdData& data) {
     height = std::min(height, static_cast<uint32_t>(scene.height));
   }
   if ((g_config.wind_motion && (g_config.wind_mode == 0 || g_config.wind_trees)) || g_config.npc_motion) {
-    if (g_wind.Resolve(native, reinterpret_cast<ID3D12Resource*>(motion.handle),
-                       reinterpret_cast<ID3D12Resource*>(depth.handle), width, height, scene.velocity_scale,
-                       scene.velocity_bias)) {
+    if (mask_w != md.texture.width || mask_h != md.texture.height) coverage = {};
+    const auto resolve = [&](D3D12_CPU_DESCRIPTOR_HANDLE rtv) {
+      return g_wind.Resolve(native, reinterpret_cast<ID3D12Resource*>(motion.handle),
+                            reinterpret_cast<ID3D12Resource*>(depth.handle), width, height, scene.velocity_scale,
+                            scene.velocity_bias, rtv);
+    };
+    if (coverage.ptr != 0) {
+      const float clear[4] = {};
+      cmd_list->clear_render_target_view(resource_view{coverage.ptr}, clear);
+      data.wind_coverage = resolve(coverage);
+    }
+    // Failure to create the optional second-target pipeline must not suppress motion vectors.
+    if (data.wind_coverage || resolve({})) {
       ++g_wind_resolves;
     } else {
       resource_lock.unlock();
@@ -4030,6 +4184,11 @@ void OnExecuteCommandList(command_queue* queue, command_list* cmd_list) {
   else
     g_reflex.OnSubmit();
   auto* const data = cmd_list->get_private_data<CmdData>();
+  if (data != nullptr && (data->guide_extent || data->has_taa) && !g_guide_submissions.Submit(*data, g_frame.load())) {
+    // The list is closed. Reset history and keep the game denoisers for the next frame.
+    g_rr_active = false;
+    g_reset = true;
+  }
   // The trees' previous wind and the NPCs' previous poses its draws read, written just before them on the same queue.
   if (data != nullptr && (!data->tree_jobs.empty() || !data->skin_jobs.empty())) {
     const bool skin = !data->skin_jobs.empty() && g_skin.ready();
@@ -4678,11 +4837,6 @@ bool OnDrawIndexed(command_list* cmd_list, uint32_t index_count, uint32_t instan
   data->scene = scene;
   data->scene_valid = true;
   {
-    std::lock_guard camera_lock(g_camera_mutex);
-    std::memcpy(g_camera_pos, scene.camera, sizeof(g_camera_pos));
-    g_camera_valid = true;
-  }
-  {
     auto* const state = cmd_list->get_private_data<state_tracking>();
     std::lock_guard obs_lock(g_drs_obs_mutex);
     g_drs_obs.scene = true;
@@ -4776,6 +4930,8 @@ void MakeRrGuides(command_list* cmd_list, CmdData& data) {
   if (!g_rr_guides.Run(reinterpret_cast<ID3D12GraphicsCommandList*>(cmd_list->get_native()), in, td.texture.width,
                        td.texture.height))
     return;
+  data.guide_extent = GuideExtent(in.width, in.height);
+  g_guide_extent = data.guide_extent;
   g_guides_frame = g_frame.load();
   ++g_guides_runs;
   RestoreTaaState(cmd_list, data);
@@ -4785,8 +4941,7 @@ void MakeRrGuides(command_list* cmd_list, CmdData& data) {
 // at t1 (x = AO, yzw = packed depth), cbSSAOParam at b0, cbSSAOParam2 at b2 and cbPostProcessCommon at b4.
 int RawMode();  // with the ray tracing switches further down
 
-erdlss::AoUpscale g_ao_upscale;
-bool g_ao_upscale_failed = false;
+
 std::atomic<uint64_t> g_ao_upscales{0};
 
 bool StochasticAoUpscale(command_list* cmd_list, CmdData& data) {
@@ -4986,6 +5141,7 @@ bool OnDraw(command_list* cmd_list, uint32_t vertex_count, uint32_t instance_cou
   }
   if (data->pass == Pass::kTaa && vertex_count == 3 && instance_count == 1) {
     data->has_taa = true;
+    data->wind_coverage = false;
     if (g_passlog_frame.load() != 0) LogPass(cmd_list, *data);
     float screen[2] = {1, 1};
     ObserveTaaResolution(cmd_list, screen);
@@ -5022,10 +5178,9 @@ bool OnDraw(command_list* cmd_list, uint32_t vertex_count, uint32_t instance_cou
 // refits their bottom-level acceleration structures (about 200 refits, in groups: a few animation dispatches, then the
 // refit), rebuilds the top level, traces two DispatchRays (AO at half size, shadows at full size; both follow the
 // render scale) and denoises the shadows (GXRtPost_*: a temporal pass with 90% history, then a-trous filters).
-// Development switches: skip parts to measure their cost, refit each structure only every Nth frame, and lengthen the
-// shadow denoiser's history (a long jitter cycle makes the 10-frame history boil on grass).
+// Preserve the game's animation and refit cadence. Skipping distant vegetation made leaf shadows
+// jump even at a steady frame rate. Only the explicit diagnostic mask can bypass these calls.
 std::atomic<uint32_t> g_rt_skip{0};         // remote "rtskip <mask>": 1 animation dispatches, 2 refits, 4 DispatchRays
-std::atomic<uint32_t> g_rt_refit_every{2};  // remote "rtrefit <N>": refit vegetation every Nth frame
 std::atomic<float> g_rt_feedback{0.0f};     // remote "rtfeedback <weight>": the denoiser's history weight, 0 = game's
 std::atomic<int> g_rt_constrain{-1};        // remote "rtconstrain 0|1|-1": its neighborhood clamp, -1 = game's (1)
 // remote "rtraw on|off": the denoiser passes pass their input through (no history, no a-trous blend), so lighting
@@ -5043,56 +5198,11 @@ std::atomic<int> g_rr_raw_mode{1};
 int RawMode() { return g_rt_raw.load() ? 2 : RrProcessingActive() ? g_rr_raw_mode.load() : 0; }
 bool RawDenoise() { return RawMode() != 0; }
 std::atomic<uint64_t> g_rt_anim{0}, g_rt_refits{0}, g_rt_skipped{0}, g_rt_rays{0}, g_rt_tlas{0}, g_rt_edits{0};
-std::atomic<uint64_t> g_rt_mismatches{0};  // refits whose schedule disagreed with their animation dispatches
 std::atomic<uint64_t> g_rt_denoise{0};    // denoiser dispatches seen
 std::atomic<uint64_t> g_rt_edit_fail[7];  // where the denoiser edit stopped (EditBoundConstants `step`)
 
-// Refit schedule by distance (remote "rtdist <near> <far>", near 0 = off): objects nearer than `near` metres are
-// refit every frame, up to `far` every Nth frame (rtrefit), beyond that every 2Nth (at most 8). The distances come
-// from the last top-level build: its instances (64-byte D3D12_RAYTRACING_INSTANCE_DESC in an upload buffer; the
-// transforms share the map's coordinates with SC_CameraPos) give each bottom-level structure's nearest distance.
-std::atomic<float> g_rt_near{20.0f}, g_rt_far{50.0f};
-std::shared_mutex g_blas_mutex;
-std::unordered_map<uint64_t, float> g_blas_distance;     // bottom-level GPU address -> nearest instance distance
-std::unordered_map<uint64_t, uint32_t> g_group_interval;  // (list kind, refit group) -> last interval
-std::atomic<uint64_t> g_rt_dist_hits{0}, g_rt_dist_misses{0};
-std::atomic<uint32_t> g_rt_buckets[3];  // structures near / middle / far at the last top-level build
-
-uint32_t RefitInterval(uint64_t blas_address) {
-  const uint32_t every = g_rt_refit_every.load();
-  const float near_m = g_rt_near.load(), far_m = g_rt_far.load();
-  if (near_m <= 0.0f || blas_address == 0) return every;
-  float distance = 0;
-  {
-    std::shared_lock lock(g_blas_mutex);
-    const auto it = g_blas_distance.find(blas_address);
-    if (it == g_blas_distance.end()) {
-      ++g_rt_dist_misses;
-      return every;
-    }
-    distance = it->second;
-  }
-  ++g_rt_dist_hits;
-  if (distance < near_m) return 1;
-  if (distance < far_m) return every;
-  return (std::min)(every * 2, 8u);
-}
-
-uint64_t GroupKey(uint64_t signature, uint32_t group) { return (signature * 0x9E3779B97F4A7C15ull) ^ group; }
-
-// The animation dispatches come before the refit they feed, so they follow the interval this group had last frame.
-uint32_t PredictedInterval(uint64_t signature, uint32_t group) {
-  std::shared_lock lock(g_blas_mutex);
-  const auto it = g_group_interval.find(GroupKey(signature, group));
-  return it == g_group_interval.end() ? 1u : it->second;
-}
-
-bool SkipThisFrame(uint32_t interval, uint32_t group) {
-  return interval > 1 && (group + g_frame.load()) % interval != 0;
-}
-
-// ReShade API 21 supplies GPU addresses for instance and shader tables. Keep the game's large
-// upload buffers (per-frame constants and instances) indexed by address for these CPU reads.
+// ReShade API 21 reports the ray generation record by GPU address. Track the game's
+// upload buffers for shader table lookups without reading back the instance list.
 struct UploadBuffer {
   uint64_t address = 0, size = 0;
   resource buffer = {0};
@@ -5160,53 +5270,6 @@ bool ResolveUpload(resource* buffer, uint64_t* offset, uint64_t size) {
   return false;
 }
 
-std::atomic<uint64_t> g_rt_instance_reads{0}, g_rt_instance_fails{0};
-
-void UpdateBlasDistances(device* dev, const acceleration_structure_build_input& in) {
-  if (in.type != acceleration_structure_build_input_type::instances || in.instances.array_of_pointers ||
-      in.instances.count == 0 || in.instances.count > 65536)
-    return;
-  float camera[3];
-  {
-    std::lock_guard lock(g_camera_mutex);
-    if (!g_camera_valid) return;
-    std::memcpy(camera, g_camera_pos, sizeof(camera));
-  }
-  const size_t bytes = size_t{in.instances.count} * 64;
-  resource buffer = {0};
-  uint64_t offset = in.instances.gpu_address;
-  void* mapped = nullptr;
-  if (!ResolveUpload(&buffer, &offset, bytes) ||
-      !dev->map_buffer_region(buffer, offset, bytes, map_access::read_only, &mapped) || mapped == nullptr) {
-    ++g_rt_instance_fails;
-    return;
-  }
-  std::vector<uint8_t> copy(bytes);
-  std::memcpy(copy.data(), mapped, bytes);
-  dev->unmap_buffer_region(buffer);
-  ++g_rt_instance_reads;
-  std::unordered_map<uint64_t, float> next;
-  next.reserve(in.instances.count);
-  uint32_t buckets[3] = {};
-  const float near_m = g_rt_near.load(), far_m = g_rt_far.load();
-  for (uint32_t i = 0; i < in.instances.count; ++i) {
-    const uint8_t* d = copy.data() + size_t{i} * 64;
-    float m[12];
-    uint64_t address = 0;
-    std::memcpy(m, d, sizeof(m));
-    std::memcpy(&address, d + 56, sizeof(address));
-    if (address == 0) continue;
-    const float dx = m[3] - camera[0], dy = m[7] - camera[1], dz = m[11] - camera[2];
-    const float distance = std::sqrt(dx * dx + dy * dy + dz * dz);
-    const auto [it, inserted] = next.try_emplace(address, distance);
-    if (!inserted) it->second = (std::min)(it->second, distance);
-  }
-  for (const auto& [address, distance] : next) ++buckets[distance < near_m ? 0 : distance < far_m ? 1 : 2];
-  for (int i = 0; i < 3; ++i) g_rt_buckets[i] = buckets[i];
-  std::unique_lock lock(g_blas_mutex);
-  g_blas_distance.swap(next);
-}
-
 bool OnDispatch(command_list* cmd_list, uint32_t, uint32_t, uint32_t) {
   auto* const data = cmd_list->get_private_data<CmdData>();
   if (data == nullptr) return false;
@@ -5216,15 +5279,7 @@ bool OnDispatch(command_list* cmd_list, uint32_t, uint32_t, uint32_t) {
   const std::string name = PipelineName(data->current.handle);
   if (name.find("_Animation") != std::string::npos) {
     ++g_rt_anim;
-    // Skinned characters (C[...]_Animation_Skin, P[ChrCustomize]..._Skin) are refit every frame: a stale copy of the
-    // player shadows the real one when they move. Vegetation can wait.
-    if (name.find("_Skin") != std::string::npos) data->rt_group_keep = true;
     if (g_rt_skip.load() & 1) return true;
-    if (!data->rt_group_keep && SkipThisFrame(PredictedInterval(data->signature, data->rt_group), data->rt_group)) {
-      data->rt_group_anim_skipped = true;
-      return true;
-    }
-    data->rt_group_animated = true;
   } else if ((g_rt_skip.load() & 8) && name.rfind("GXRtPost_", 0) == 0) {
     return true;
   } else if (RawMode() == 2 && name == "GXRtPost_DenoiseATrousFilter") {
@@ -5279,41 +5334,21 @@ bool OnDispatch(command_list* cmd_list, uint32_t, uint32_t, uint32_t) {
 }
 
 bool OnBuildAccelerationStructure(command_list* cmd_list, acceleration_structure_type type,
-                                  acceleration_structure_build_flags, uint32_t input_count,
-                                  const acceleration_structure_build_input* inputs, resource, uint64_t, resource_view,
-                                  resource_view dest, acceleration_structure_build_mode mode) {
+                                  acceleration_structure_build_flags, uint32_t,
+                                  const acceleration_structure_build_input*, resource, uint64_t, resource_view,
+                                  resource_view, acceleration_structure_build_mode mode) {
   auto* const data = cmd_list->get_private_data<CmdData>();
   if (data == nullptr) return false;
   ProfileWork(cmd_list, *data, 4);
   if (type == acceleration_structure_type::top_level) {
     ++g_rt_tlas;
-    if (input_count == 1 && inputs != nullptr) UpdateBlasDistances(cmd_list->get_device(), inputs[0]);
     return false;
   }
-  const uint32_t group = data->rt_group++;
-  const bool keep = data->rt_group_keep;
-  const bool animated = data->rt_group_animated, anim_skipped = data->rt_group_anim_skipped;
-  data->rt_group_keep = data->rt_group_animated = data->rt_group_anim_skipped = false;
-  if (mode != acceleration_structure_build_mode::update) return false;  // only refits can wait
+  if (mode != acceleration_structure_build_mode::update) return false;
   ++g_rt_refits;
-  // D3D12: an acceleration structure's view is its GPU address (reshade_api_resource.hpp).
-  const uint32_t interval = keep ? 1u : RefitInterval(dest.handle);
-  {
-    std::unique_lock lock(g_blas_mutex);
-    g_group_interval[GroupKey(data->signature, group)] = interval;
-  }
-  bool skip = SkipThisFrame(interval, group);
-  // The animation dispatches decided with last frame's interval; when this one differs, the refit still follows them.
-  if (animated || anim_skipped) {
-    const bool follow = anim_skipped && !animated;
-    if (follow != skip) ++g_rt_mismatches;
-    skip = follow;
-  }
-  if ((g_rt_skip.load() & 2) || skip) {
-    ++g_rt_skipped;
-    return true;
-  }
-  return false;
+  if ((g_rt_skip.load() & 2) == 0) return false;
+  ++g_rt_skipped;
+  return true;
 }
 
 // The ray generation shaders (GXRayGen_dirLightShadow, GXRayGen_ao) draw their random numbers with a sin hash of
@@ -5627,14 +5662,15 @@ void WriteFrameIndex(command_list* cmd_list) {
 // Routes the game's ray generation dispatches: rtgen 1 (the exact port) always, 2-4 only while Ray Reconstruction
 // runs (OurAoActive); otherwise the game's own shaders run. True when the game's dispatch is to be skipped: the sun
 // shadows ran with our shader instead, or the game's half-size AO is not needed.
-bool RouteRayGen(command_list* cmd_list, uint64_t raygen_address, uint64_t raygen_size,
+bool RouteRayGen(command_list* cmd_list, const erdlss::rt_pipeline::Bindings& rays,
+                 uint64_t raygen_address, uint64_t raygen_size,
                  uint64_t miss_address, uint64_t miss_size, uint64_t miss_stride,
                  uint64_t hit_address, uint64_t hit_size, uint64_t hit_stride,
                  uint64_t callable_address, uint64_t callable_size, uint64_t callable_stride,
                  uint32_t width, uint32_t height, uint32_t depth) {
   const int mode = g_rt_shadow_raygen.load();
   const bool our_ao = OurAoActive();
-  if (mode == 0 || (mode >= 2 && !our_ao) || raygen_size < D3D12_SHADER_IDENTIFIER_SIZE_IN_BYTES ||
+  if (!rays.valid || mode == 0 || (mode >= 2 && !our_ao) || raygen_size < D3D12_SHADER_IDENTIFIER_SIZE_IN_BYTES ||
       raygen_size > kRayGenSlotBytes)
     return false;
   device* const dev = cmd_list->get_device();
@@ -5649,7 +5685,7 @@ bool RouteRayGen(command_list* cmd_list, uint64_t raygen_address, uint64_t rayge
   uint8_t record[kRayGenSlotBytes];
   std::memcpy(record, mapped, static_cast<size_t>(raygen_size));
   dev->unmap_buffer_region(buffer);
-  if (erdlss::rt_pipeline::IsGameAo(record)) {
+  if (rays.IsGameAo(record)) {
     if (!our_ao || !EnsureRayGenRing(dev) || !dev->get_resource_gpu_address(g_raygen_ring)) return false;
     ++g_rt_ao_skipped;
     return true;
@@ -5659,7 +5695,7 @@ bool RouteRayGen(command_list* cmd_list, uint64_t raygen_address, uint64_t rayge
                       : mode == 3 ? erdlss::ShadowRayGen::kPortAoBlue
                                   : erdlss::ShadowRayGen::kPortAo;
   uint8_t id[D3D12_SHADER_IDENTIFIER_SIZE_IN_BYTES];
-  if (!erdlss::rt_pipeline::Replacement(record, wanted, id) || !EnsureRayGenRing(dev)) return false;
+  if (!rays.Replacement(record, wanted, id) || !EnsureRayGenRing(dev)) return false;
   const uint64_t ring_address = dev->get_resource_gpu_address(g_raygen_ring);
   if (!ring_address) return false;
   if (wanted == erdlss::ShadowRayGen::kPortAoTemporal) WriteFrameIndex(cmd_list);
@@ -5715,7 +5751,7 @@ bool OnDispatchRays(command_list* cmd_list, uint64_t raygen_address, uint64_t ra
     }
   }
   if ((g_rt_skip.load() & 4) != 0) return true;
-  return RouteRayGen(cmd_list, raygen_address, raygen_size, miss_address, miss_size, miss_stride,
+  return RouteRayGen(cmd_list, data->rays, raygen_address, raygen_size, miss_address, miss_size, miss_stride,
                      hit_address, hit_size, hit_stride, callable_address, callable_size, callable_stride,
                      width, height, depth);
 }
@@ -5770,11 +5806,8 @@ void ApplyRenderScale() {
         g_dlss.feature_scale() == g_config.render_scale)
       scale = std::clamp(g_config.render_scale.load(), g_dlss.min_scale(), g_dlss.max_scale());
   }
-  // DLSS needs about 8 x (output / render)^2 jitter positions when it upscales (NVIDIA); the game cycles through 8.
-  const uint32_t phases = g_jitter_phases.load();
-  g_taa_jitter.Apply(scale >= 1.0f ? 0u
-                     : phases != 0 ? phases
-                                   : std::clamp(static_cast<uint32_t>(std::ceil(8.0f / (scale * scale))), 9u, 64u));
+  const bool rr = RrProcessingActive() && RayTracingActive();
+  g_taa_jitter.Apply(JitterPhases(scale, rr, g_jitter_phases.load()));
   if (scale == 1.0f && !g_render_scale_set) return;  // never touch the engine without a reason
   if (!g_render_scale.found()) {
     if (g_render_scale_missing) return;
@@ -5859,7 +5892,7 @@ void OnPresent(command_queue* queue, swapchain* sc, const rect*, const rect*, ui
     g_passlog.clear();
     g_passlog_frame = 0;
   }
-  if (!g_retired.empty() && g_device != nullptr) {
+  if (g_device != nullptr) {
     std::lock_guard lock(g_dlss_mutex);
     for (auto it = g_retired.begin(); it != g_retired.end();) {
       if (frame > it->frame + 8) {
@@ -6281,6 +6314,10 @@ void OnReshadePresent(effect_runtime* runtime) {
     g_skin.set_max_bones(static_cast<uint32_t>(std::clamp(std::atoi(arg.c_str()), 1, 1365)));
   } else if (command == "windtrees") {
     g_config.wind_trees = arg != "off";
+  } else if (command == "rrhint") {
+    if (!arg.empty()) g_config.rr_foliage = FoliageStrength(std::strtof(arg.c_str(), nullptr), 0);
+    result = "RR foliage stability " + std::to_string(g_config.rr_foliage.load()) +
+             ", masks submitted " + std::to_string(g_hint_frames.load());
   } else if (command == "treedistance") {
     if (!arg.empty()) g_config.wind_tree_distance = std::clamp(std::atoi(arg.c_str()), 0, 500);
     result = "tree wind distance " + std::to_string(g_config.wind_tree_distance.load()) + " m (0 = unlimited)";
@@ -6330,21 +6367,16 @@ void OnReshadePresent(effect_runtime* runtime) {
     if (!arg.empty()) g_stretch_inputs = arg != "off";
     result = g_stretch_inputs ? "stretch on" : "stretch off";
   } else if (command == "jitter") {
-    // jitter <phases>: the TAA's jitter cycle while upscaling, 8 = the game's, 0 = from the scale (development)
+    // jitter <phases>: 8 = game sequence, 0 = automatic based on scale and RR (development)
     if (!arg.empty()) g_jitter_phases = static_cast<uint32_t>(std::clamp(std::atoi(arg.c_str()), 0, 64));
     result = g_taa_jitter.status();
-  } else if (command == "rtskip" || command == "rtrefit" || command == "rtfeedback" || command == "rtinfo" ||
-             command == "rtdist" || command == "rtconstrain" || command == "rtraw") {
+  } else if (command == "rtskip" || command == "rtfeedback" || command == "rtinfo" ||
+             command == "rtconstrain" || command == "rtraw") {
     if (command == "rtraw" && !arg.empty()) g_rt_raw = arg == "on";
     if (command == "rtconstrain" && !arg.empty()) g_rt_constrain = std::clamp(std::atoi(arg.c_str()), -1, 1);
     // ray tracing development switches (see OnDispatch); rtinfo: per-frame counts since the last rtinfo
     if (command == "rtskip" && !arg.empty()) g_rt_skip = static_cast<uint32_t>(std::atoi(arg.c_str()));
-    if (command == "rtrefit" && !arg.empty()) g_rt_refit_every = static_cast<uint32_t>(std::clamp(std::atoi(arg.c_str()), 1, 16));
     if (command == "rtfeedback" && !arg.empty()) g_rt_feedback = std::clamp(std::strtof(arg.c_str(), nullptr), 0.0f, 0.995f);
-    if (command == "rtdist" && !arg.empty()) {
-      g_rt_near = (std::max)(0.0f, std::strtof(arg.c_str(), nullptr));
-      if (!arg2.empty()) g_rt_far = (std::max)(g_rt_near.load(), std::strtof(arg2.c_str(), nullptr));
-    }
     static uint64_t last_frame = 0, last[6] = {};
     const uint64_t now[6] = {g_rt_anim.load(), g_rt_refits.load(), g_rt_skipped.load(), g_rt_tlas.load(),
                              g_rt_rays.load(), g_rt_edits.load()};
@@ -6353,23 +6385,13 @@ void OnReshadePresent(effect_runtime* runtime) {
     for (int i = 0; i < 6; ++i) per[i] = double(now[i] - last[i]) / double(frames), last[i] = now[i];
     last_frame = g_frame.load();
     char text[768];
-    const uint64_t hits = g_rt_dist_hits.exchange(0), misses = g_rt_dist_misses.exchange(0);
-    const uint64_t mismatches = g_rt_mismatches.exchange(0);
     std::snprintf(text, sizeof(text),
-                  "distance schedule near %.0f m far %.0f m: structures %u / %u / %u, lookups %llu hit %llu missed, "
-                  "instance reads %llu ok %llu failed; "
-                  "raw %d, skip %u, refit every %u, feedback %.3f, constrain %d; per frame over %llu: %.1f animation dispatches, %.1f refits "
-                  "(%.1f skipped, %.2f following their animation against the schedule), %.2f top-level builds, %.2f DispatchRays, %.2f denoiser edits; totals: %llu denoiser "
-                  "dispatches, edit failures at steps 1-6: %llu %llu %llu %llu %llu %llu",
-                  g_rt_near.load(), g_rt_far.load(), g_rt_buckets[0].load(), g_rt_buckets[1].load(),
-                  g_rt_buckets[2].load(), static_cast<unsigned long long>(hits),
-                  static_cast<unsigned long long>(misses),
-                  static_cast<unsigned long long>(g_rt_instance_reads.load()),
-                  static_cast<unsigned long long>(g_rt_instance_fails.load()),
-                  g_rt_raw.load() ? 1 : 0, g_rt_skip.load(), g_rt_refit_every.load(), g_rt_feedback.load(),
-                  g_rt_constrain.load(),
-                  static_cast<unsigned long long>(frames), per[0], per[1], per[2],
-                  static_cast<double>(mismatches) / static_cast<double>(frames), per[3], per[4], per[5],
+                  "full-rate vegetation, raw %d, skip %u, feedback %.3f, constrain %d; per frame over %llu: "
+                  "%.1f animation dispatches, %.1f refits (%.1f skipped), %.2f top-level builds, %.2f DispatchRays, "
+                  "%.2f denoiser edits; totals: %llu denoiser dispatches, edit failures at steps 1-6: "
+                  "%llu %llu %llu %llu %llu %llu",
+                  g_rt_raw.load() ? 1 : 0, g_rt_skip.load(), g_rt_feedback.load(), g_rt_constrain.load(),
+                  static_cast<unsigned long long>(frames), per[0], per[1], per[2], per[3], per[4], per[5],
                   static_cast<unsigned long long>(g_rt_denoise.load()),
                   static_cast<unsigned long long>(g_rt_edit_fail[1].load()),
                   static_cast<unsigned long long>(g_rt_edit_fail[2].load()),
@@ -6455,6 +6477,8 @@ void OnReshadePresent(effect_runtime* runtime) {
              ", guides drawn " +
              std::to_string(g_guides_runs.load()) + " times (last frame " + std::to_string(g_guides_frame.load()) +
              ", now " + std::to_string(g_frame.load()) + ")" + (g_rr_guides_failed ? ", guides failed" : "") +
+             ", ordered " + std::to_string(g_guide_submissions.matched.load()) + ", missing " +
+             std::to_string(g_guide_submissions.missing.load()) + ", across present " + std::to_string(g_guide_late.load()) +
              "; " + DlssStatus();
   } else if (command == "jitterinfo" || command == "jittersrc") {
     if (command == "jittersrc" && !arg.empty()) g_jitter_source = arg == "counter" ? 1 : 0;
@@ -6623,6 +6647,16 @@ void OnOverlay(effect_runtime* runtime) {
       state = CustomRaysRecent() ? "  running, with the add-on's rays"
                                  : "  running, waiting for the add-on's shadow output";
     ImGui::TextUnformatted(state);
+    if (g_config.wind_motion && g_config.wind_trees) {
+      float strength = g_config.rr_foliage.load();
+      if (ImGui::SliderFloat("RR foliage stability", &strength, 0.0f, 1.0f, "%.2f", ImGuiSliderFlags_AlwaysClamp)) {
+        g_config.rr_foliage = FoliageStrength(strength, 0);
+        SaveConfig();
+      }
+      ImGui::SetItemTooltip("Ask Ray Reconstruction to reduce shimmer on slowly moving leaves. Lower this if leaves "
+                            "look soft or leave trails. 0 turns the hint off. Requires RR preset F and tree motion "
+                            "vectors. Does not change how often trees or shadows update.");
+    }
   } else if (DlssEnabled() && g_nvidia_ready && g_dlss.rr_available() && RayTracingActive()) {
     ImGui::TextUnformatted("  recommended: the game's ray tracing is on");
   }

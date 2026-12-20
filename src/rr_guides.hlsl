@@ -43,12 +43,16 @@ struct Guides {
   float4 normal_roughness : SV_Target0;
   float4 diffuse_albedo : SV_Target1;
   float4 specular_albedo : SV_Target2;
+  float hardware_depth : SV_Target3;
 };
 
 Guides PSMain(float4 position : SV_Position) {
   const int2 p = int2(position.xy);
   Guides o;
+  // Forward draws may change the depth buffer before the TAA pass. Preserve the
+  // reversed hardware depth of the surface that supplies all three material guides.
   const float depth = g_depth.Load(int3(p, 0));
+  o.hardware_depth = depth;
   if (depth <= 0.0f) {
     o.normal_roughness = 0.0f;
     o.diffuse_albedo = float4(0.5f, 0.5f, 0.5f, 1.0f);

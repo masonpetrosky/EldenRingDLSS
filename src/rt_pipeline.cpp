@@ -26,24 +26,15 @@ constexpr wchar_t kPortAoTemporalExport[] = L"ErdlssShadowAoTemporalRayGen";
 // offsetof(ID3D12Device5Vtbl, CreateStateObject) / sizeof(void*) in the Windows SDK's C declaration of the interface
 // (COM vtable layouts never change).
 constexpr size_t kCreateStateObjectSlot = 62;
-constexpr size_t kIdSize = D3D12_SHADER_IDENTIFIER_SIZE_IN_BYTES;
+// Private to this add-on. Do not hold a COM reference or a raw pointer after the event.
+constexpr GUID kRayBindings = {0x30d6229e, 0x7819, 0x4d98, {0xb6, 0x1e, 0x25, 0xe8, 0xd9, 0xc2, 0x41, 0x58}};
 
 using CreateStateObjectFn = HRESULT(STDMETHODCALLTYPE*)(ID3D12Device5*, const D3D12_STATE_OBJECT_DESC*, REFIID,
                                                          void**);
 std::atomic<CreateStateObjectFn> g_original{nullptr};
 void** g_slot = nullptr;
 
-struct Identifiers {
-  uint8_t game[kIdSize];
-  uint8_t port[kIdSize];
-  uint8_t port_ao[kIdSize];
-  uint8_t port_ao_blue[kIdSize];
-  uint8_t port_ao_temporal[kIdSize];
-  uint8_t game_ao[kIdSize];
-};
-
 std::mutex g_mutex;
-std::vector<Identifiers> g_pipelines;  // under g_mutex: one set per pipeline we extended, newest last
 std::string g_status = "no ray tracing pipeline seen";
 
 void Log(reshade::log::level level, const std::string& text) {
@@ -60,32 +51,6 @@ bool Lists(const D3D12_SUBOBJECT_TO_EXPORTS_ASSOCIATION& association, const wcha
   for (UINT i = 0; i < association.NumExports; ++i)
     if (association.pExports[i] != nullptr && std::wcscmp(association.pExports[i], name) == 0) return true;
   return false;
-}
-
-void SaveIdentifiers(ID3D12StateObject* pipeline) {
-  ID3D12StateObjectProperties* properties = nullptr;
-  if (FAILED(pipeline->QueryInterface(IID_PPV_ARGS(&properties)))) return;
-  const void* game = properties->GetShaderIdentifier(kGameExport);
-  const void* port = properties->GetShaderIdentifier(kPortExport);
-  const void* port_ao = properties->GetShaderIdentifier(kPortAoExport);
-  const void* port_ao_blue = properties->GetShaderIdentifier(kPortAoBlueExport);
-  const void* port_ao_temporal = properties->GetShaderIdentifier(kPortAoTemporalExport);
-  const void* game_ao = properties->GetShaderIdentifier(kGameAoExport);
-  if (game != nullptr && port != nullptr && port_ao != nullptr && port_ao_blue != nullptr &&
-      port_ao_temporal != nullptr && game_ao != nullptr) {
-    Identifiers ids;
-    std::memcpy(ids.game, game, kIdSize);
-    std::memcpy(ids.port, port, kIdSize);
-    std::memcpy(ids.port_ao, port_ao, kIdSize);
-    std::memcpy(ids.port_ao_blue, port_ao_blue, kIdSize);
-    std::memcpy(ids.port_ao_temporal, port_ao_temporal, kIdSize);
-    std::memcpy(ids.game_ao, game_ao, kIdSize);
-    std::lock_guard lock(g_mutex);
-    if (g_pipelines.size() >= 8) g_pipelines.erase(g_pipelines.begin());
-    g_pipelines.push_back(ids);
-    g_status = "shadow ray generation shaders added to " + std::to_string(g_pipelines.size()) + " pipeline(s)";
-  }
-  properties->Release();
 }
 
 HRESULT STDMETHODCALLTYPE HookedCreateStateObject(ID3D12Device5* self, const D3D12_STATE_OBJECT_DESC* desc,
@@ -152,8 +117,7 @@ HRESULT STDMETHODCALLTYPE HookedCreateStateObject(ID3D12Device5* self, const D3D
     }
     return original(self, desc, riid, out);
   }
-  SaveIdentifiers(static_cast<ID3D12StateObject*>(*out));
-  Log(reshade::log::level::info, "Ray tracing pipeline: " + Status() + ".");
+  // ReShade delivers the completed pipeline via init_pipeline after this call returns.
   return hr;
 }
 
@@ -184,30 +148,51 @@ void RemoveHook() {
   g_slot = nullptr;
 }
 
-bool Replacement(const void* current, ShadowRayGen wanted, void* out) {
-  std::lock_guard lock(g_mutex);
-  for (const Identifiers& ids : g_pipelines) {
-    if (std::memcmp(current, ids.game, kIdSize) != 0 && std::memcmp(current, ids.port, kIdSize) != 0 &&
-        std::memcmp(current, ids.port_ao, kIdSize) != 0 && std::memcmp(current, ids.port_ao_blue, kIdSize) != 0 &&
-        std::memcmp(current, ids.port_ao_temporal, kIdSize) != 0)
-      continue;
-    const uint8_t* const want = wanted == ShadowRayGen::kPort         ? ids.port
-                                : wanted == ShadowRayGen::kPortAo     ? ids.port_ao
-                                : wanted == ShadowRayGen::kPortAoBlue ? ids.port_ao_blue
-                                : wanted == ShadowRayGen::kPortAoTemporal ? ids.port_ao_temporal
-                                                                          : ids.game;
-    if (std::memcmp(current, want, kIdSize) == 0) return false;
-    std::memcpy(out, want, kIdSize);
+void Initialize(ID3D12StateObject* state) {
+  if (state == nullptr) return;
+  ID3D12StateObjectProperties* properties = nullptr;
+  if (FAILED(state->QueryInterface(IID_PPV_ARGS(&properties)))) return;
+  // The game names its exports. ReShade's get_pipeline_shader_group_handles uses index-based
+  // names for pipelines it creates itself, which cannot identify these native exports.
+  Bindings ids;
+  const auto copy = [&](const wchar_t* name, ShaderId& dest) {
+    const void* id = properties->GetShaderIdentifier(name);
+    if (id) std::memcpy(dest.data(), id, dest.size());
+    return id != nullptr;
+  };
+  ids.valid = copy(kPortExport, ids.shadow[1]) && copy(kGameExport, ids.shadow[0]) &&
+              copy(kPortAoExport, ids.shadow[2]) && copy(kPortAoBlueExport, ids.shadow[3]) &&
+              copy(kPortAoTemporalExport, ids.shadow[4]) && copy(kGameAoExport, ids.ao);
+  properties->Release();
+  if (!ids.valid) return;
+  const bool stored = SUCCEEDED(state->SetPrivateData(kRayBindings, sizeof(ids), &ids));
+  {
+    std::lock_guard lock(g_mutex);
+    g_status = stored ? "ReShade API 21 matched the shadow and AO pipeline"
+                      : "could not store shader identifiers on the pipeline";
+  }
+  Log(stored ? reshade::log::level::info : reshade::log::level::warning, "Ray tracing pipeline: " + Status() + ".");
+}
+
+void Bindings::Bind(ID3D12StateObject* state) {
+  UINT bytes = sizeof(*this);
+  if (!state || FAILED(state->GetPrivateData(kRayBindings, &bytes, this)) || bytes != sizeof(*this)) valid = false;
+}
+
+bool Bindings::Replacement(const void* current, ShadowRayGen wanted, void* out) const {
+  const auto index = static_cast<size_t>(wanted);
+  if (!valid || !current || !out || index >= shadow.size()) return false;
+  for (const auto& id : shadow) {
+    if (std::memcmp(current, id.data(), id.size()) != 0) continue;
+    if (id == shadow[index]) return false;
+    std::memcpy(out, shadow[index].data(), id.size());
     return true;
   }
   return false;
 }
 
-bool IsGameAo(const void* id) {
-  std::lock_guard lock(g_mutex);
-  for (const Identifiers& ids : g_pipelines)
-    if (std::memcmp(id, ids.game_ao, kIdSize) == 0) return true;
-  return false;
+bool Bindings::IsGameAo(const void* id) const {
+  return valid && id && std::memcmp(id, ao.data(), ao.size()) == 0;
 }
 
 std::string Status() {

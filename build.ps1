@@ -2,7 +2,10 @@
 param([string]$Config = 'Release', [switch]$Tests)
 $ErrorActionPreference = 'Stop'
 
-if (-not (Test-Path "$PSScriptRoot\third_party\dlss\lib\nvsdk_ngx_s.lib")) {
+$sdk = Join-Path $PSScriptRoot 'third_party/dlss'
+if (-not (Test-Path "$sdk/lib/nvsdk_ngx_s.lib") -or
+    (Get-Content "$sdk/VERSION" -ErrorAction SilentlyContinue) -ne 'v310.9.16' -or
+    -not (Test-Path "$sdk/bin/rel/nvngx_dlss.dll") -or -not (Test-Path "$sdk/bin/rel/nvngx_dlssd.dll")) {
   & "$PSScriptRoot\tools\fetch_dlss_sdk.ps1" | Out-Null
 }
 if (-not (Test-Path "$PSScriptRoot\third_party\nvapi\amd64\nvapi64.lib")) {

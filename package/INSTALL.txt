@@ -4,13 +4,13 @@ https://github.com/masonpetrosky/EldenRingDLSS
 Offline only. Start the supplied me3 profile with Steam running. Keep the game offline and
 do not use this add-on with Easy Anti-Cheat or matchmaking.
 
-Upgrading from 0.4.1
---------------------
+Upgrading from 0.4.1 or 0.4.2
+-----------------------------
 Close the game and back up the working folder. ReShade 6.8 cannot load this build.
-Replace EldenRingDLSS.addon64. If you have ReShade 6.8, also replace ReShade64.asi with
-the full add-on build of 6.9.1 as described below. Keep your INI files. A standard 0.4.1
-install already has the NVIDIA DLLs. For older versions, start from a fresh folder.
-To roll back, restore your previous add-on and its matching ReShade version together.
+Copy EldenRingDLSS.addon64, nvngx_dlss.dll and nvngx_dlssd.dll together. The two DLLs
+provide NVIDIA DLSS 310.9.16. If you have ReShade 6.8 or 6.9.0, also replace ReShade64.asi
+with the full add-on build of 6.9.1 as described below. Keep your INI files. For older
+versions, start from a fresh folder. To roll back, restore your whole backed-up folder.
 
 Requirements
 ------------
@@ -18,8 +18,9 @@ Requirements
   compatible RTX 40 or 50 series GPU and hardware-accelerated GPU scheduling on Windows.
 - ELDEN RING on Steam, App Ver. 1.17.2 or 1.17.1. New game versions may need an update.
 - me3 (ModEngine3) from https://github.com/garyttierney/me3
-- ReShade 6.9 with full add-on support (API 21). Tested with 6.9.1 from https://reshade.me/
-  ReShade is a separate download.
+- ReShade 6.9.1 with full add-on support (API 21) from https://reshade.me/
+  Use the separate full add-on download. Skip 6.9.0. The 6.9.1 patch reverts a D3D12
+  change linked to flicker and stutters in some games.
 
 Installing
 ----------

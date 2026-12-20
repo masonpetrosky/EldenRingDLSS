@@ -22,9 +22,8 @@ if (!(Test-Path -LiteralPath $ReShadeDll -PathType Leaf)) {
 }
 $source = Get-Item -LiteralPath $ReShadeDll
 $info = $source.VersionInfo
-if ($info.ProductName -ne 'ReShade' -or $info.FileMajorPart -lt 6 -or
-    ($info.FileMajorPart -eq 6 -and $info.FileMinorPart -lt 9)) {
-  throw 'ReShade 6.9 (API 21) is required. Use ReShade 6.9.1 with full add-on support.'
+if ($info.ProductName -ne 'ReShade' -or $info.FileVersionRaw -lt [version]'6.9.1.0') {
+  throw 'Use ReShade 6.9.1 or newer with full add-on support. Upgrade 6.9.0 before deploying.'
 }
 New-Item -ItemType Directory -Force $dst | Out-Null
 # The .asi name makes ReShade use its own folder as base path while still hooking D3D12 and DXGI.

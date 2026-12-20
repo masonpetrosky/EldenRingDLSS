@@ -30,6 +30,9 @@ foreach ($dll in 'sl.interposer.dll', 'sl.common.dll', 'sl.dlss_g.dll', 'sl.refl
 foreach ($path in $files.Values) {
   $inputFile = Get-Item -LiteralPath (Join-Path $root $path)
   if (!$inputFile.Length) { throw "Empty input $path" }
+  if ($inputFile.Name -match '^nvngx_dlss[dg]?\.dll$' -and $inputFile.VersionInfo.FileVersionRaw -ne [version]'310.9.16.0') {
+    throw "Refresh the DLSS SDK and Streamline runtimes before packaging. Unexpected version at $path."
+  }
   if ($inputFile.Extension -eq '.dll') {
     $signature = Get-AuthenticodeSignature -LiteralPath $inputFile.FullName
     if ($signature.Status -ne 'Valid' -or $signature.SignerCertificate.GetNameInfo('SimpleName', $false) -ne 'NVIDIA Corporation') {

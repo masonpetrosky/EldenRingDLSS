@@ -3,6 +3,58 @@
 The user's goal: make Elden Ring's ray tracing a practical option instead of an extremely expensive one. Upscaling
 (stage 3) is the base for that. This note collects what is known and the plan (2026-10-10).
 
+## 0.4.3 verification · 2026-12-20
+
+This section supersedes the older experiments below. The add-on no longer skips skinned or vegetation animation
+or acceleration structure refits for performance. With ray tracing off it never throttled the rasterized trees.
+WindTreeDistance only changes how much tree wind contributes to motion vectors. It defaults to unlimited range.
+
+### Feeding Ray Reconstruction
+
+Checked against the [NVIDIA DLSS 310.9.16 RR guide](https://github.com/NVIDIA/DLSS/blob/v310.9.16/doc/DLSS-RR%20Integration%20Guide.pdf).
+SR and RR have distinct NGX parameter blocks and optimal-settings callbacks. RR accepts one fixed input size at a
+time, including the game's rounding. Its viewport is the active top-left subrect of the larger surfaces.
+Use the linear scene before tonemapping with reversed hardware depth and at least 32 jitter positions. Leave
+the SR exposure settings and current-colour mask out of RR. The game has no ray-traced reflections here.
+
+- Copy hardware depth from the light pass alongside world normals, packed linear roughness and linear diffuse
+  and specular albedo. Later forward draws changed 301,578 of 8,294,400 depth values in one DLAA capture.
+  That is a real mismatch, although the two distant trees had matching depths. It cannot by itself explain their noise.
+- A CPU Present counter can change between recording the light and TAA lists. Track the actual order in the
+  queue. Two consecutive matching light/TAA pairs prime a view. A mismatched submission is detected after
+  recording and invalidates history for the next frame. Check the `ordered` and `missing` totals in `rr`.
+- `rrdump name` captures the six inputs, the later TAA depth for comparison and, when enabled, the
+  responsivity mask with its coverage and stencil. Run `python tools/check_rr_inputs.py shots/name --require-hint`
+  on a view with visible trees. Omit the option for an ordinary guide check. This needs NumPy.
+- In a camera pan, capture `mv 10 pan` and run `python tools/check_rr_motion.py shots/pan 2572 1448` with
+  the render size from `rr`. This uses OpenCV and NumPy. Across nine pairs per size, median absolute log2 green
+  reprojection error was 0.097 / 0.107 / 0.115 at native / 67% / 50%, versus 0.266 / 0.273 / 0.261 with
+  zero motion. Multiplying by negative render height on both axes beat the opposite direction and ±10% scaling.
+
+### Slow foliage
+
+`RrFoliageStability` is the strength of a signed R16_FLOAT hint for RR preset F (the 310.9.16 default).
+The extra R8 target of the wind resolve marks visible fragments by depth. Intersect that with stencil class 3,
+which by itself would include stone. Fade the hint from −1 to 0 between 0.15 and 1.35 render pixels of motion.
+The other pixels receive zero. The optional pass has no separate colour history. The add-on keeps the normal
+motion resolve and ordinary RR if it cannot create the additional targets. Compare `rrhint 0` and `rrhint 1`.
+
+Single-machine measurements at Summonwater Village, 3840×2160 HDR, RTX 5070 Ti, RT Maximum, Frame Generation
+off. Full vegetation updates throughout. Two seven-second runs at each setting in on/off/off/on order per size.
+Each run was paired with a 72-frame desktop crop. The columns for the two trees are reductions in the 90th
+percentile of temporal noise across the crop. For each pixel use the standard deviation of second differences
+of high-pass log luminance, divided by √6. This measures rapid changes including some real movement.
+
+| Render size | FPS off | FPS on | Tree by arch | Tree against sky |
+| --- | ---: | ---: | ---: | ---: |
+| 3840×2160 | 33.5 | 33.5 | 19% | 16% |
+| 2572×1448 | 49.7 | 49.5 | 15% | 7% |
+| 1920×1080 | 61.5 | 61.2 | 30% | 22% |
+
+In that run the spatial high-pass magnitude fell by up to 6%. Lighting and weather matter. A later rain
+sequence showed no consistent improvement in the upper tail at the arch. In a separate comparison with the
+previous refit policy, full updates added about 2.3 ms per rendered frame. The cost varies with the scene.
+
 ## Elden Ring's ray tracing
 
 Patch 1.09 (March 2023) added ray-traced **shadows and ambient occlusion**, no reflections. FromSoftware's notes warn
@@ -266,9 +318,13 @@ shaders share local root signature 6723 (`l_rayGenCB` b16, normal t67, depth t68
 - `l_rayGenCB` is one buffer for all three, so the AO settings are readable in the shadow dispatch.
 
 **How ours gets in** (`src/rt_pipeline.*`, `src/rt_raygen.hlsl`):
-- ReShade's `create_pipeline` event cannot change it: when an add-on edits a D3D12 state object, ReShade 6.8
-  rebuilds it from its own description, which drops local root signatures (`case
-  D3D12_STATE_SUBOBJECT_TYPE_LOCAL_ROOT_SIGNATURE: break;` in its d3d12_device.cpp).
+- Since 0.4.3, ReShade 6.9.1 reports the ray tracing shader groups through `init_pipeline`. Attach the
+  identifiers to that specific state object, read them on `bind_pipeline` for the ray tracing stage and
+  use only that command list's bindings on `dispatch_rays`. The state object owns its data. Resetting
+  the list or binding an unrelated pipeline clears selection.
+- [ReShade 6.9.1's D3D12 implementation](https://github.com/crosire/reshade/blob/v6.9.1/source/d3d12/d3d12_device.cpp#L2677-L2678)
+  still omits local root signatures and [their export associations](https://github.com/crosire/reshade/blob/v6.9.1/source/d3d12/d3d12_device.cpp#L2826-L2831).
+  Rebuilding through `create_pipeline` would lose the bindings required by the game's shader records.
 - So the add-on hooks the native device's `CreateStateObject` (vtable slot 62, checked with `offsetof` on the SDK's
   C declaration) below ReShade, and appends to the game's pipeline description our DXIL library (exports
   `ErdlssShadowRayGen`, `ErdlssShadowAoRayGen`) and an association giving them the game's ray generation local root

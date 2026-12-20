@@ -1,27 +1,31 @@
 # Elden Ring DLSS player support
 
-## Updating to 0.4.2
+## Updating to 0.4.3
 
-Use [ReShade 6.9.1 with full add-on support](https://reshade.me/). The add-on now uses
-ReShade API 21. ReShade 6.8 cannot load it. ReShade 6.9 changed how it reports ray tracing
-addresses, so an older add-on could report Ray Reconstruction while its custom rays were missing.
+Use [ReShade 6.9.1 with full add-on support](https://reshade.me/). Avoid 6.9.0.
+[ReShade 6.9.1](https://reshade.me/releases/10394-6-9) rolls back a D3D12 sampler change linked to
+flickering and stutters in some games. The intermittent high-FPS flashes remain under investigation.
+ReShade 6.8 cannot load this build. API 21 changed how ray tracing addresses are reported. With an
+older add-on, Ray Reconstruction could run while custom rays were missing.
 
 1. Close the game. Back up your working profile, including its INI files.
-2. For a standard 0.4.1 me3 install, replace `EldenRingDLSS.addon64` and, if still on 6.8,
-   `ReShade64.asi` in the same folder. Extract `ReShade64.dll` from the full add-on installer and
-   rename it to `ReShade64.asi`. Keep your settings. For older or customized installs use the full
+2. For a standard 0.4.1 or 0.4.2 me3 install, replace `EldenRingDLSS.addon64`, `nvngx_dlss.dll`
+   and `nvngx_dlssd.dll` together. On 6.8 or 6.9.0 also replace `ReShade64.asi`. Extract
+   `ReShade64.dll` from the full add-on installer and rename it to `ReShade64.asi`.
+   Keep your settings. For older or customized installs use the full
    [release zip](https://github.com/masonpetrosky/EldenRingDLSS/releases) and its `INSTALL.txt`.
 3. Start Steam and launch the offline me3 profile. Open Home → Add-ons and check that Elden Ring
    DLSS appears once. Start with Frame Generation off. F9 switches between DLSS and game TAA and
-   saves the choice. To roll back, restore both the add-on and its matching ReShade version.
+   saves the choice. To roll back, restore the whole backed-up folder.
 
 ## What to try
 
 | Symptom | First check |
 | --- | --- |
 | Crash or hang at launch | Try the supplied offline profile with only the supplied files and one full add-on ReShade. If it still fails, close the game, move only `EldenRingDLSS.addon64` out of the folder and try the same profile again. Save the log after each attempt. Check for a second loader in the game folder before combining mod packs. |
-| Rain confined to a corner or a zoom when resting | Test 0.4.2 in rain or rest at a Site of Grace at the same scale. If another effect is clipped, name the area, effect and camera direction. |
+| Rain confined to a corner or a zoom when resting | Test 0.4.3 in rain or rest at a Site of Grace at the same scale. If another effect is clipped, name the area, effect and camera direction. |
 | DLSS switches off at 80% or 85% | Update, check Enabled, then select the scale again. The overlay should say Quality and show the requested render dimensions. At 100% it should say DLAA. |
+| Shimmer with Ray Reconstruction | Keep tree motion vectors on. RR foliage stability defaults to 1.00 for preset F. Try a lower value if branches look soft or leave trails. 0 disables the hint. |
 | Distant tree shimmer | Keep `WindTrees=1` and try `WindTreeDistance=50` in the overlay or INI. This fades out tree wind motion between 37.5 and 50 metres. Camera motion stays active. Set the distance to 0 to restore unlimited range. `WindTrees=0` disables tree wind motion at every distance. |
 | Strong moving shadows or fine foliage that crawls | Compare the same view with Frame Generation off. Try 67% or 100% with preset K. Restart after setting the scale so the texture mip bias matches it. Lighting, wind and camera motion all matter. |
 | Brief dark flashes while moving at high frame rates | Try `FrameGeneration=0` and restart. Try the normal 60 FPS cap separately. Please report whether this happens with ray tracing off, and whether changing scale after launch matters. Still under investigation. |

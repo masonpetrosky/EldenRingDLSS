@@ -1,15 +1,34 @@
 # Changelog
 
+## 0.4.3 (2026-12-20)
+
+- Use **[ReShade 6.9.1 with full add-on support](https://reshade.me/)**. Upgrade 6.9.0 as well as
+  6.8. The [6.9.1 patch](https://reshade.me/releases/10394-6-9) reverses a D3D12 change associated
+  with flicker and stutters in some games.
+- Keep every animation and geometry update for ray-traced vegetation. This removes a source of
+  stepping in moving shadows. Expect higher GPU cost with ray tracing enabled.
+- Add **RR foliage stability** for preset F. It reduces shimmer on slow leaves. Set it to 0 in
+  the overlay if you prefer the unmodified RR output. Tree motion vectors must be enabled.
+- Select shadow and ambient occlusion shaders from the ray tracing pipeline bound to each command
+  list. An unrelated or unrecognized pipeline keeps its own shaders.
+- Update Super Resolution and Ray Reconstruction to [NVIDIA DLSS 310.9.16](https://github.com/NVIDIA/DLSS/releases/tag/v310.9.16).
+  Keep the two features' parameters separate, use the RR settings query and recreate RR at the exact render size.
+- Use at least 32 jitter positions for RR. Capture depth alongside the material buffers and wait for
+  matching submissions after a load or resize. Retain the game's denoisers until RR is running.
+- On 0.4.2 with full ReShade 6.9.1, replace `EldenRingDLSS.addon64`, `nvngx_dlss.dll` and
+  `nvngx_dlssd.dll` together. Keep your INI files.
+  The intermittent high-FPS flashes remain open.
+
 ## 0.4.2 (2026-12-20)
 
-**Requires ReShade 6.9 with full add-on support (API 21).** Use 6.9.1. When upgrading from
+**Use ReShade 6.9.1 with full add-on support (API 21).** When upgrading from
 0.4.1 on ReShade 6.8, replace both `ReShade64.asi` and `EldenRingDLSS.addon64`. Keep your INI files.
 
 - Fix rain and drifting light effects confined to the upper-left part of the screen while upscaling.
   Correct the final blur when resting at a Site of Grace so it no longer zooms into that corner.
 - Fix custom render scales including 80% and 85% switching DLSS off. These use Quality at the
   requested dimensions. The overlay now shows when texture mip bias needs a restart.
-- Fix missing custom shadow and ambient occlusion rays with ReShade 6.9. Report their actual activity.
+- Fix missing custom shadow and ambient occlusion rays with ReShade API 21. Report their actual activity.
 - Add `WindTreeDistance` in metres to the overlay and INI. Try 50 for distant tree shimmer.
   The default of 0 keeps the original unlimited range.
 - Share jitter and reset history across DLSS and Frame Generation transitions. Pause interpolation

@@ -120,7 +120,7 @@ class WindMotion {
   // Binds its own descriptor heap, root signature, pipeline, targets, viewport and scissor; the caller restores the
   // game's.
   bool Resolve(ID3D12GraphicsCommandList* cmd, ID3D12Resource* motion, ID3D12Resource* depth, uint32_t width,
-               uint32_t height, float encode_scale, float encode_bias);
+               uint32_t height, float encode_scale, float encode_bias, D3D12_CPU_DESCRIPTOR_HANDLE coverage = {});
 
   // Development controls: a fixed time step for the previous pose (seconds, 0 = the game's FC_GlobalDt), skipping
   // the resolve draw (the streams are still reset), the relative depth tolerance of the resolve, using vertex-only
@@ -162,7 +162,7 @@ class WindMotion {
 
   bool RootFor(uint64_t layout_key, const std::vector<RootParam>& layout, bool skin, Root* root);
   void BindTreeJob(ID3D12GraphicsCommandList* cmd, const TreeJob& job);
-  ID3D12PipelineState* ResolvePipeline(DXGI_FORMAT dsv_format);
+  ID3D12PipelineState* ResolvePipeline(DXGI_FORMAT dsv_format, bool coverage);
 
   ID3D12Device* device_ = nullptr;
   bool ready_ = false;
@@ -178,7 +178,7 @@ class WindMotion {
   ID3D12RootSignature* patch_rs_ = nullptr;
   ID3D12PipelineState* patch_pso_ = nullptr;
   std::mutex resolve_mutex_;
-  std::unordered_map<int, ID3D12PipelineState*> resolve_psos_;  // per depth-stencil view format
+  std::unordered_map<int, ID3D12PipelineState*> resolve_psos_;  // per depth-stencil view format and coverage output
   ID3D12Resource* prev_ = nullptr;     // streamed previous clip positions (float4 per vertex)
   ID3D12Resource* cur_ = nullptr;      // streamed current clip positions
   ID3D12Resource* filled_ = nullptr;   // stream-output filled sizes: previous at 0, current at 16
