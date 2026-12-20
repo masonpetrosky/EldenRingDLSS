@@ -180,7 +180,7 @@ documents each key.
 | --- | --- | --- |
 | `Enabled` | 0 | DLSS on (1) or the game's TAA (0). F9 toggles it and saves it. |
 | `Preset` | 0 | DLSS preset: 0 = NVIDIA's default for the mode, 5 = E, 10 = J, 11 = K, 12 = L, 13 = M. |
-| `RenderScale` | 1.0 | Render size per axis; below 1 DLSS upscales (0.50, 0.58, 0.67, 0.77). |
+| `RenderScale` | 1.0 | Render size per axis. Use 0.50, 0.58, 0.67 or a custom value like 0.85. Above 0.67, Quality keeps the requested input size up to native DLAA. Restart to match the texture mip bias. |
 | `GameExposure` | 1 | Give DLSS the game's exposure instead of DLSS's auto-exposure. |
 | `GameSharpening` | 0 | Run the game's TAA sharpening on the DLSS output (`SharpenStrength`). |
 | `MipBias` | -1.0 | Texture LOD bias for DLAA; log2(RenderScale) is added when upscaling. Needs a restart. |

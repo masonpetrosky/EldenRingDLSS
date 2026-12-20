@@ -33,8 +33,6 @@ struct Mode {
 };
 constexpr Mode kModes[] = {
     {NVSDK_NGX_PerfQuality_Value_DLAA, 1.0f, "DLAA", NVSDK_NGX_Parameter_DLSS_Hint_Render_Preset_DLAA},
-    {NVSDK_NGX_PerfQuality_Value_UltraQuality, 0.77f, "Ultra Quality",
-     NVSDK_NGX_Parameter_DLSS_Hint_Render_Preset_UltraQuality},
     {NVSDK_NGX_PerfQuality_Value_MaxQuality, 0.667f, "Quality", NVSDK_NGX_Parameter_DLSS_Hint_Render_Preset_Quality},
     {NVSDK_NGX_PerfQuality_Value_Balanced, 0.58f, "Balanced", NVSDK_NGX_Parameter_DLSS_Hint_Render_Preset_Balanced},
     {NVSDK_NGX_PerfQuality_Value_MaxPerf, 0.5f, "Performance", NVSDK_NGX_Parameter_DLSS_Hint_Render_Preset_Performance},
@@ -42,7 +40,8 @@ constexpr Mode kModes[] = {
      NVSDK_NGX_Parameter_DLSS_Hint_Render_Preset_UltraPerformance},
 };
 
-// DLAA at full size, otherwise the mode whose ratio is closest.
+// UltraQuality exists in the API, but NGX 310.9 rejects it with 0xBAD00010. Use Quality for
+// custom ratios above 67% and pass the actual input size through unchanged. Reserve DLAA for native.
 const Mode& PickMode(float scale) {
   if (scale >= 0.999f) return kModes[0];
   const Mode* best = &kModes[1];

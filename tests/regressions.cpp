@@ -175,36 +175,34 @@ void CheckGpuWrappers(const std::wstring& sdk_dir) {
   erdlss::Dlss dlss;
   const fs::path logs = fs::temp_directory_path() / L"erdlss-regressions";
   fs::create_directories(logs);
-  Check(dlss.Init(device.Get(), sdk_dir, logs.wstring()), dlss.status().c_str());
-  Check(dlss.Create(list.Get(), 3840, 2160, FeatureRenderSize(3840, 1920, 0.67f),
-                    FeatureRenderSize(2160, 1080, 0.67f), 0.67f, 13, true, false), dlss.status().c_str());
-  Check(dlss.accepts(2572, 1448), "real NGX feature must accept the requested 67% input");
-  Check(std::clamp(0.67f, dlss.min_scale(), dlss.max_scale()) > 0.66f,
-        "real NGX scale clamp must allow the increase from 50% to 67%");
-  Check(SUCCEEDED(list->Close()), "close feature creation list");
-  ID3D12CommandList* lists[] = {list.Get()};
-  queue->ExecuteCommandLists(1, lists);
-  Check(SUCCEEDED(queue->Signal(fence.Get(), 1)), "signal feature creation");
-  HANDLE event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
-  Check(event != nullptr, "create completion event");
-  Check(SUCCEEDED(fence->SetEventOnCompletion(1, event)), "set completion event");
-  const DWORD wait = WaitForSingleObject(event, 10000);
-  CloseHandle(event);
-  Check(wait == WAIT_OBJECT_0, "wait for feature creation before release");
-  Check(SUCCEEDED(allocator->Reset()) && SUCCEEDED(list->Reset(allocator.Get(), nullptr)), "reset creation list");
+  const bool initialized = dlss.Init(device.Get(), sdk_dir, logs.wstring());
+  Check(initialized, dlss.status().c_str());
   Check(dlss.rr_available(), "Ray Reconstruction must be available for the GPU checks");
-  Check(dlss.Create(list.Get(), 3840, 2160, FeatureRenderSize(3840, 1920, 0.67f),
-                    FeatureRenderSize(2160, 1080, 0.67f), 0.67f, 0, true, false, true), dlss.status().c_str());
-  Check(dlss.feature_rr() && dlss.accepts(2572, 1448), "real RR feature must accept the increased render size");
-  Check(SUCCEEDED(list->Close()), "close RR creation list");
-  queue->ExecuteCommandLists(1, lists);
-  Check(SUCCEEDED(queue->Signal(fence.Get(), 2)), "signal RR creation");
-  event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
-  Check(event != nullptr, "create RR completion event");
-  Check(SUCCEEDED(fence->SetEventOnCompletion(2, event)), "set RR completion event");
-  const DWORD rr_wait = WaitForSingleObject(event, 10000);
-  CloseHandle(event);
-  Check(rr_wait == WAIT_OBJECT_0, "wait for RR creation before release");
+  uint64_t submitted = 0;
+  for (const float scale : {0.67f, 0.85f, 0.80f, 0.99f, 1.0f}) {
+    for (const bool rr : {false, true}) {
+      if (submitted)
+        Check(SUCCEEDED(allocator->Reset()) && SUCCEEDED(list->Reset(allocator.Get(), nullptr)), "reset creation list");
+      const bool created = dlss.Create(list.Get(), 3840, 2160, FeatureRenderSize(3840, 1920, scale),
+                                      FeatureRenderSize(2160, 1080, scale), scale, rr ? 0 : 13, true, false, rr);
+      std::printf("%.2f %s: %s\n", scale, rr ? "RR" : "SR", dlss.status().c_str());
+      Check(created, dlss.status().c_str());
+      Check(dlss.feature_rr() == rr && dlss.accepts(EngineRenderSize(3840, scale), EngineRenderSize(2160, scale)),
+            "feature must accept the requested render size");
+      Check(std::fabs(std::clamp(scale, dlss.min_scale(), dlss.max_scale()) - scale) < 0.002f,
+            "feature must allow the transition up from 50%");
+      Check(SUCCEEDED(list->Close()), "close feature creation list");
+      ID3D12CommandList* lists[] = {list.Get()};
+      queue->ExecuteCommandLists(1, lists);
+      Check(SUCCEEDED(queue->Signal(fence.Get(), ++submitted)), "signal feature creation");
+      HANDLE event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+      Check(event != nullptr, "create completion event");
+      Check(SUCCEEDED(fence->SetEventOnCompletion(submitted, event)), "set completion event");
+      const DWORD wait = WaitForSingleObject(event, 10000);
+      CloseHandle(event);
+      Check(wait == WAIT_OBJECT_0, "wait for feature creation before release");
+    }
+  }
   dlss.Shutdown();
 
   erdlss::SkinMotion skin;
