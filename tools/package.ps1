@@ -1,43 +1,76 @@
-# Packs a release zip from the built add-on: dist\EldenRingDLSS-<version>.zip with an me3 profile, the add-on folder
-# (add-on, NVIDIA's release DLSS DLLs, default settings) and the licenses. ReShade is not included; the user adds
-# ReShade64.asi (INSTALL.txt). Build first (build.ps1); the version comes from CMakeLists.txt.
+# Build first with build.ps1. Only the files in this manifest can enter the release.
+# ReShade is a separate download (INSTALL.txt). Leave existing test folders alone.
 $ErrorActionPreference = 'Stop'
-
-$root = Resolve-Path (Join-Path $PSScriptRoot '..')
+$root = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '..')).ProviderPath
 $version = [regex]::Match((Get-Content (Join-Path $root 'CMakeLists.txt') -Raw), 'project\(EldenRingDLSS VERSION ([\d.]+)').Groups[1].Value
+if ($version -notmatch '^\d+\.\d+\.\d+$') { throw 'Missing project version.' }
 $addon = Join-Path $root 'build\EldenRingDLSS.addon64'
-if ((Get-Item $addon).VersionInfo.FileVersion -ne $version) { throw "build\EldenRingDLSS.addon64 is not version $version; run build.ps1." }
-
-$name = "EldenRingDLSS-$version"
-$stage = Join-Path $root "dist\$name"
-if (Test-Path $stage) { Remove-Item $stage -Recurse -Force }
-$folder = Join-Path $stage 'EldenRingDLSS'
-$licenses = Join-Path $stage 'licenses'
-New-Item -ItemType Directory -Force $folder, $licenses | Out-Null
-
-$package = Join-Path $root 'package'
-Copy-Item (Join-Path $package 'EldenRingDLSS.me3') $stage
-(Get-Content (Join-Path $package 'INSTALL.txt') -Raw).Replace('@VERSION@', $version) |
-  Set-Content (Join-Path $stage 'INSTALL.txt') -Encoding utf8NoBOM -NoNewline
-Copy-Item $addon, (Join-Path $package 'EldenRingDLSS.ini'), (Join-Path $package 'ReShade.ini') $folder
-Copy-Item (Join-Path $root 'third_party\dlss\bin\rel\nvngx_dlss.dll'), (Join-Path $root 'third_party\dlss\bin\rel\nvngx_dlssd.dll') $folder
-# Streamline for frame generation (tools\fetch_streamline.ps1): NVIDIA's signed DLLs as they come.
-$streamline = Join-Path $root 'third_party\streamline'
-foreach ($dll in 'sl.interposer.dll', 'sl.common.dll', 'sl.dlss_g.dll', 'sl.reflex.dll', 'sl.pcl.dll', 'nvngx_dlssg.dll') {
-  Copy-Item (Join-Path $streamline "bin\$dll") $folder
+if ((Get-Item -LiteralPath $addon).VersionInfo.FileVersion -ne $version) {
+  throw "Build the $version add-on with build.ps1 before packaging."
 }
 
-Copy-Item (Join-Path $root 'LICENSE') (Join-Path $licenses 'LICENSE.txt')
-Copy-Item (Join-Path $root 'third_party\dlss\LICENSE.txt') (Join-Path $licenses 'NVIDIA-RTX-SDKs-LICENSE.txt')
-Copy-Item (Join-Path $root 'third_party\reshade\LICENSE.md') (Join-Path $licenses 'ReShade-LICENSE.md')
-Copy-Item (Join-Path $root 'third_party\imgui\LICENSE.txt') (Join-Path $licenses 'ImGui-LICENSE.txt')
-Copy-Item (Join-Path $root 'third_party\nvapi\License.txt') (Join-Path $licenses 'NVAPI-LICENSE.txt')
-# Streamline's own license; nvngx_dlssg.dll comes under the RTX SDKs license above, Reflex under its own.
-Copy-Item (Join-Path $streamline 'LICENSE.txt') (Join-Path $licenses 'Streamline-LICENSE.txt')
-Copy-Item (Join-Path $streamline 'reflex.license.txt') (Join-Path $licenses 'Reflex-LICENSE.txt')
+$files = [ordered]@{
+  'EldenRingDLSS.me3' = 'package/EldenRingDLSS.me3'
+  'EldenRingDLSS/EldenRingDLSS.addon64' = 'build/EldenRingDLSS.addon64'
+  'EldenRingDLSS/EldenRingDLSS.ini' = 'package/EldenRingDLSS.ini'
+  'EldenRingDLSS/ReShade.ini' = 'package/ReShade.ini'
+  'EldenRingDLSS/nvngx_dlss.dll' = 'third_party/dlss/bin/rel/nvngx_dlss.dll'
+  'EldenRingDLSS/nvngx_dlssd.dll' = 'third_party/dlss/bin/rel/nvngx_dlssd.dll'
+  'licenses/LICENSE.txt' = 'LICENSE'
+  'licenses/NVIDIA-RTX-SDKs-LICENSE.txt' = 'third_party/dlss/LICENSE.txt'
+  'licenses/ReShade-LICENSE.md' = 'third_party/reshade/LICENSE.md'
+  'licenses/ImGui-LICENSE.txt' = 'third_party/imgui/LICENSE.txt'
+  'licenses/NVAPI-LICENSE.txt' = 'third_party/nvapi/License.txt'
+  'licenses/Streamline-LICENSE.txt' = 'third_party/streamline/LICENSE.txt'
+  'licenses/Reflex-LICENSE.txt' = 'third_party/streamline/reflex.license.txt'
+}
+foreach ($dll in 'sl.interposer.dll', 'sl.common.dll', 'sl.dlss_g.dll', 'sl.reflex.dll', 'sl.pcl.dll', 'nvngx_dlssg.dll') {
+  $files["EldenRingDLSS/$dll"] = "third_party/streamline/bin/$dll"
+}
+foreach ($path in $files.Values) {
+  $inputFile = Get-Item -LiteralPath (Join-Path $root $path)
+  if (!$inputFile.Length) { throw "Empty input $path" }
+  if ($inputFile.Extension -eq '.dll') {
+    $signature = Get-AuthenticodeSignature -LiteralPath $inputFile.FullName
+    if ($signature.Status -ne 'Valid' -or $signature.SignerCertificate.GetNameInfo('SimpleName', $false) -ne 'NVIDIA Corporation') {
+      throw "Expected a signed NVIDIA release DLL at $path."
+    }
+  }
+}
 
-$zip = Join-Path $root "dist\$name.zip"
-if (Test-Path $zip) { Remove-Item $zip -Force }
-Compress-Archive -Path (Join-Path $stage '*') -DestinationPath $zip -CompressionLevel Optimal
-Get-Item $zip | Select-Object Name, Length
-(Get-FileHash $zip -Algorithm SHA256).Hash
+$dist = Join-Path $root 'dist'
+New-Item -ItemType Directory -Path $dist -Force | Out-Null
+if ((Get-Item -LiteralPath $dist).Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'Unexpected dist link.' }
+$zip = Join-Path $dist "EldenRingDLSS-$version.zip"
+$temp = Join-Path $dist ([IO.Path]::GetRandomFileName())
+$instructions = [IO.File]::ReadAllText((Join-Path $root 'package/INSTALL.txt')).Replace('@VERSION@', $version)
+try {
+  $archive = [IO.Compression.ZipFile]::Open($temp, 'Create')
+  try {
+    foreach ($entry in $files.GetEnumerator()) {
+      [IO.Compression.ZipFileExtensions]::CreateEntryFromFile($archive, (Join-Path $root $entry.Value), $entry.Key) | Out-Null
+    }
+    $writer = [IO.StreamWriter]::new($archive.CreateEntry('INSTALL.txt').Open(), [Text.UTF8Encoding]::new($false))
+    try { $writer.Write($instructions) } finally { $writer.Dispose() }
+  } finally { $archive.Dispose() }
+  $check = [IO.Compression.ZipFile]::OpenRead($temp)
+  try {
+    if ($check.Entries.Count -ne ($files.Count + 1)) { throw 'Unexpected archive contents.' }
+    foreach ($entry in $files.GetEnumerator()) {
+      $data = $check.GetEntry($entry.Key).Open()
+      try { $hash = (Get-FileHash -InputStream $data).Hash } finally { $data.Dispose() }
+      if ($hash -ne (Get-FileHash -LiteralPath (Join-Path $root $entry.Value)).Hash) {
+        throw "Archive verification failed for $($entry.Key)"
+      }
+    }
+    $reader = [IO.StreamReader]::new($check.GetEntry('INSTALL.txt').Open())
+    try {
+      if ($reader.ReadToEnd() -cne $instructions) { throw 'INSTALL.txt verification failed.' }
+    } finally { $reader.Dispose() }
+  } finally { $check.Dispose() }
+  [IO.File]::Move($temp, $zip, $true)
+} finally {
+  if (Test-Path -LiteralPath $temp -PathType Leaf) { Remove-Item -LiteralPath $temp -Force }
+}
+Get-Item -LiteralPath $zip | Select-Object Name, Length
+(Get-FileHash -LiteralPath $zip).Hash

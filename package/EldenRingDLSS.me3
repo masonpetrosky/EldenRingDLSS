@@ -1,4 +1,5 @@
 profileVersion = "v1"
+start_online = false
 
 [[supports]]
 game = "eldenring"

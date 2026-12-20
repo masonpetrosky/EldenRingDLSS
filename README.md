@@ -1,13 +1,18 @@
 # Elden Ring DLSS
 
-A [ReShade](https://reshade.me) 6.8 add-on that replaces ELDEN RING's temporal anti-aliasing with NVIDIA DLSS on
+**Updating to 0.4.2?** Use [ReShade 6.9.1 with full add-on support](https://reshade.me/).
+If you're on ReShade 6.8, replace both `ReShade64.asi` and `EldenRingDLSS.addon64`. Keep your INI files.
+[Upgrade help and known issues](docs/support.md) · [Changelog](CHANGELOG.md)
+
+A [ReShade](https://reshade.me) 6.9 add-on that replaces ELDEN RING's temporal anti-aliasing with NVIDIA DLSS on
 Direct3D 12: DLAA at native resolution, or upscaling from a lower render resolution through the engine's own
 (console) dynamic resolution, plus several fixes the game needs before DLSS looks right. It also makes the game's
 ray tracing cheaper, and replaces its ray tracing denoisers with DLSS Ray Reconstruction, fed by the add-on's own
 rays.
 
-This is a personal research project, developed and tested on one machine (RTX 5070 Ti, 4K HDR, ELDEN RING App Ver.
-1.17.2 (`eldenring.exe` file version 2.7.2.0; developed on 1.17.1), ReShade 6.8, [me3](https://github.com/garyttierney/me3) 0.13). It is
+This is a personal research project, developed and tested on one machine (RTX 5070 Ti, 4K HDR and 1080p SDR,
+ELDEN RING App Ver.
+1.17.2 (`eldenring.exe` file version 2.7.2.0; developed on 1.17.1), ReShade 6.9.1, [me3](https://github.com/garyttierney/me3) 0.13). It is
 published so that the reverse engineering and the lessons in `docs/` do not have to be repeated, and so that others
 can play with it: a ready-to-use zip is on the [Releases](https://github.com/masonpetrosky/EldenRingDLSS/releases)
 page. Use it at your own risk and offline only (me3 runs the game without Easy Anti-Cheat and keeps it off the
@@ -117,7 +122,8 @@ on an RTX 5070 Ti, partly paid back by the denoisers and rays it replaces, so pa
   hardware-accelerated GPU scheduling (Windows graphics settings).
 - ELDEN RING (Steam), App Ver. 1.17.2 or 1.17.1 (shown on the title screen). Code patterns and offsets are version
   specific (see Limitations).
-- ReShade 6.8 **with full add-on support**.
+- ReShade 6.9 **with full add-on support** (API 21). Use [6.9.1](https://reshade.me/) for the tested setup.
+  When upgrading from 0.4.1, replace the old `ReShade64.asi` too. ReShade 6.8 cannot load the new add-on.
 - A way to load ReShade into the game without Easy Anti-Cheat. The scripts here use me3 profiles.
 - To build: Visual Studio 2022 or later (MSVC, C++20), CMake, Ninja, the Windows SDK (`fxc`, `dxc`), PowerShell 7,
   and the [NVIDIA DLSS SDK](https://github.com/NVIDIA/DLSS) (fetched by a script; not part of this repository).
@@ -137,7 +143,8 @@ NGX, NPC and tree wind checks on an RTX GPU after building with `-Tests`:
 ```
 build/erdlss_regressions.exe --gpu third_party/dlss/bin/rel
 build/erdlss_regressions.exe --npc     # NPC previous poses on the GPU: 16 characters, shuffled draws and bone pool
-build/erdlss_regressions.exe --trees   # tree wind patches: 24 trees regrouped every frame, before their lists and inline
+build/erdlss_regressions.exe --trees   # tree wind patches for 24 trees regrouped every frame
+build/erdlss_regressions.exe --water   # native water reflections with the D3D12 debug layer
 ```
 
 After a game update, this checks the version-specific lookups (see Limitations) against the game's executable
@@ -153,7 +160,7 @@ frame-time changes still need in-game testing.
 ## Installing
 
 Download `EldenRingDLSS-<version>.zip` from [Releases](https://github.com/masonpetrosky/EldenRingDLSS/releases) and
-follow its `INSTALL.txt`. In short: take `ReShade64.dll` from the installer of ReShade 6.8 or newer with full add-on
+follow its `INSTALL.txt`. In short: take `ReShade64.dll` from the installer of ReShade 6.9.1 with full add-on
 support (the installer opens as a zip archive in 7-Zip), put it into the zip's `EldenRingDLSS` folder as
 `ReShade64.asi`, and double-click `EldenRingDLSS.me3` to start the game through me3. F9 toggles DLSS, the ReShade
 overlay (Home) has the settings. Nothing is written to the game folder. What changed between versions:
@@ -164,9 +171,9 @@ overlay (Home) has the settings. Nothing is written to the game folder. What cha
 `tools/package.ps1` packs the release zip from a build (`dist\`). For development,
 `tools/deploy.ps1 -Target main` copies ReShade, the add-on and NVIDIA's release DLSS DLL(s) into an me3 natives folder
 and adds it to the `eldenring-default` profile; `-Target dev` makes a separate `eldenring-dlss-dev` profile with
-NVIDIA's developer DLLs (watermark, extra logging). Pass `-ReShadeDll <path>` with your ReShade 6.8 add-on DLL.
-Without me3, put `ReShade64.dll` (renamed as your loader needs), `EldenRingDLSS.addon64`, `nvngx_dlss.dll` (and
-`nvngx_dlssd.dll` for Ray Reconstruction) in the folder your loader uses as ReShade's base path.
+NVIDIA's developer DLLs (watermark, extra logging). Pass `-ReShadeDll <path>` with your ReShade 6.9.1 full add-on DLL.
+For an existing offline ReShade setup, put `EldenRingDLSS.addon64`, `EldenRingDLSS.ini` and the eight
+NVIDIA DLLs (`nvngx_dlss*.dll` and `sl.*.dll`) in the folder your loader uses as ReShade's base path.
 
 The game must be closed while installing (the add-on file is locked while it runs).
 
@@ -247,14 +254,14 @@ hooks, remote control), `src/dlss.*` (NGX wrapper, SR and RR), `src/render_scale
 - Version specific: the resolution scale is found by a code pattern, and the TAA filter (for the jitter) by its
   vtable, which the add-on looks up through the game's RTTI (`eldenring.exe` 2.7.2.0 moved it). A game update can
   break either: the add-on then renders at full size (DLAA) or keeps the game's 8 jitter positions, and logs it.
-- Tested on one GPU, at 4K and in HDR. Some corrections depend on exact sizes (render sizes are rounded by the engine
-  to 4 or 8 pixels).
+- Tested on an RTX 5070 Ti at 4K HDR and 1080p SDR. The engine rounds render sizes to multiples of 4 or 8 pixels.
 - Ray Reconstruction at 50-67% shows more shimmer in grass than at DLAA. It comes from the upscale (it stays with the
   game's own rays and with RR off); the add-on's own rays (`RtShadowRayGen`, on by default) remove the wave pattern
   the game's noise made in distant grass under RR.
-- Frame generation is not available under Wine or Proton, and DLSS-G pauses while the game's window is not focused.
-- Every normal exit of the game ends in a harmless WER crash report (an allocator check at shutdown); it predates
-  this add-on.
+- Frame generation pauses when the game loses focus. Wine/Proton testing is opt-in and unverified.
+  See [player support and known issues](docs/support.md) for test steps and workarounds.
+- On the test PC, a normal exit sometimes records a Windows error in the game's shutdown allocator.
+  That predates the add-on. Please report crashes during startup or play separately.
 
 ## Credits and licenses
 

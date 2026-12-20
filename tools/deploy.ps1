@@ -6,7 +6,7 @@
 #                 profile, so test builds never touch the everyday setup.
 param(
   [Parameter(Mandatory)][ValidateSet('main', 'dev')][string]$Target,
-  [string]$ReShadeDll = 'C:\Program Files (x86)\Steam\steamapps\common\FINAL FANTASY VII REBIRTH\End\Binaries\Win64\dxgi.dll'
+  [string]$ReShadeDll
 )
 $ErrorActionPreference = 'Stop'
 
@@ -15,11 +15,21 @@ $profiles = Join-Path $env:LOCALAPPDATA 'garyttierney\me3\config\profiles'
 $folder = if ($Target -eq 'main') { 'EldenRingDLSS' } else { 'EldenRingDLSS-dev' }
 $dlssBuild = if ($Target -eq 'main') { 'rel' } else { 'dev' }
 $dst = Join-Path $profiles "natives\$folder"
+if (Get-Process -Name eldenring -ErrorAction SilentlyContinue) { throw 'Close Elden Ring before deploying.' }
+if (!$ReShadeDll) { $ReShadeDll = Join-Path $profiles 'natives\EldenRingDLSS\ReShade64.asi' }
+if (!(Test-Path -LiteralPath $ReShadeDll -PathType Leaf)) {
+  throw 'Pass -ReShadeDll with the path to ReShade64.dll from ReShade 6.9.1 with full add-on support.'
+}
+$source = Get-Item -LiteralPath $ReShadeDll
+$info = $source.VersionInfo
+if ($info.ProductName -ne 'ReShade' -or $info.FileMajorPart -lt 6 -or
+    ($info.FileMajorPart -eq 6 -and $info.FileMinorPart -lt 9)) {
+  throw 'ReShade 6.9 (API 21) is required. Use ReShade 6.9.1 with full add-on support.'
+}
 New-Item -ItemType Directory -Force $dst | Out-Null
-
-if ((Get-Item $ReShadeDll).VersionInfo.ProductName -ne 'ReShade') { throw "$ReShadeDll is not ReShade." }
 # The .asi name makes ReShade use its own folder as base path while still hooking D3D12 and DXGI.
-Copy-Item $ReShadeDll (Join-Path $dst 'ReShade64.asi') -Force
+$asi = Join-Path $dst 'ReShade64.asi'
+if ($source.FullName -ne $asi) { Copy-Item -LiteralPath $source.FullName -Destination $asi -Force }
 Copy-Item (Join-Path $root 'build\EldenRingDLSS.addon64') $dst -Force
 Copy-Item (Join-Path $root "third_party\dlss\bin\$dlssBuild\nvngx_dlss.dll") $dst -Force
 # Ray Reconstruction (RayReconstruction=1 in the add-on's ini)
@@ -62,6 +72,7 @@ path = 'natives/$folder/ReShade64.asi'
 if ($Target -eq 'dev') {
   @"
 profileVersion = "v1"
+start_online = false
 
 [[supports]]
 game = "eldenring"

@@ -1,0 +1,79 @@
+# Elden Ring DLSS player support
+
+## Updating to 0.4.2
+
+Use [ReShade 6.9.1 with full add-on support](https://reshade.me/). The add-on now uses
+ReShade API 21. ReShade 6.8 cannot load it. ReShade 6.9 changed how it reports ray tracing
+addresses, so an older add-on could report Ray Reconstruction while its custom rays were missing.
+
+1. Close the game. Back up your working profile, including its INI files.
+2. For a standard 0.4.1 me3 install, replace `EldenRingDLSS.addon64` and, if still on 6.8,
+   `ReShade64.asi` in the same folder. Extract `ReShade64.dll` from the full add-on installer and
+   rename it to `ReShade64.asi`. Keep your settings. For older or customized installs use the full
+   [release zip](https://github.com/masonpetrosky/EldenRingDLSS/releases) and its `INSTALL.txt`.
+3. Start Steam and launch the offline me3 profile. Open Home → Add-ons and check that Elden Ring
+   DLSS appears once. Start with Frame Generation off. F9 switches between DLSS and game TAA and
+   saves the choice. To roll back, restore both the add-on and its matching ReShade version.
+
+## What to try
+
+| Symptom | First check |
+| --- | --- |
+| Crash or hang at launch | Try the supplied offline profile with only the supplied files and one full add-on ReShade. If it still fails, close the game, move only `EldenRingDLSS.addon64` out of the folder and try the same profile again. Save the log after each attempt. Check for a second loader in the game folder before combining mod packs. |
+| Rain confined to a corner or a zoom when resting | Test 0.4.2 in rain or rest at a Site of Grace at the same scale. If another effect is clipped, name the area, effect and camera direction. |
+| DLSS switches off at 80% or 85% | Update, check Enabled, then select the scale again. The overlay should say Quality and show the requested render dimensions. At 100% it should say DLAA. |
+| Distant tree shimmer | Keep `WindTrees=1` and try `WindTreeDistance=50` in the overlay or INI. This fades out tree wind motion between 37.5 and 50 metres. Camera motion stays active. Set the distance to 0 to restore unlimited range. `WindTrees=0` disables tree wind motion at every distance. |
+| Strong moving shadows or fine foliage that crawls | Compare the same view with Frame Generation off. Try 67% or 100% with preset K. Restart after setting the scale so the texture mip bias matches it. Lighting, wind and camera motion all matter. |
+| Brief dark flashes while moving at high frame rates | Try `FrameGeneration=0` and restart. Try the normal 60 FPS cap separately. Please report whether this happens with ray tracing off, and whether changing scale after launch matters. Still under investigation. |
+| Freeze on a resolution switch with Frame Generation | Select the final resolution with Frame Generation off, restart, then try fixed 2x before Dynamic. If startup fails, set `FrameGeneration=0` in the INI with the game closed. DSR and DLDSR on laptops still need confirmation. |
+
+### Wine and Proton
+
+This build has been tested on Windows. On Linux, first check that ReShade alone loads, then try
+`RenderScale=1.00`, `RayReconstruction=0`, `FrameGeneration=0` and `AllowProtonFG=0`. Check that
+the NVIDIA GPU and NVAPI are visible to Proton. If only the HUD shows, try F9. A specific NGX
+CUDA descriptor failure (NVAPI status `-5`) now pauses DLSS for the session and logs the reason.
+That fallback does not repair a missing driver feature. Include the **first** NGX or NVAPI error,
+even if the overlay says zero evaluation failures. See also [DXVK-NVAPI #393](https://github.com/jp7677/dxvk-nvapi/issues/393).
+
+Only after ordinary DLSS works, testers with compatible GPUs can put both lines under
+`[EldenRingDLSS]` and restart.
+
+```ini
+AllowProtonFG=1
+FrameGeneration=2
+```
+
+This opts in to the normal Streamline startup checks. Linux Frame Generation remains experimental.
+Restore both values to 0 before relaunching if it fails.
+
+## Reporting a problem
+
+Use [GitHub issues](https://github.com/masonpetrosky/EldenRingDLSS/issues) or
+[Nexus bugs](https://www.nexusmods.com/eldenring/mods/11315?tab=bugs). Include the game, mod,
+ReShade and loader versions, GPU and driver, output resolution and HDR state. Give the scale,
+preset, Frame Generation, ray tracing and Ray Reconstruction settings, the nearest grace and
+a short sequence that reproduces it. If other mods are needed, include their load order.
+
+Copy `ReShade.log` from beside ReShade **before launching again**. Share just the relevant
+`[ERDLSS]`, NGX and Streamline lines around the first error. Remove account names, personal paths
+and IDs. No save file, full system report or crash dump is needed for a public post.
+
+## What was checked
+
+One RTX 5070 Ti, Windows, game 1.17.2. Results on other systems may differ.
+
+- **Rain.** In Mistwood at 3840 × 2160 HDR and 50%, comparing the GPU target immediately before
+  and after each rain draw showed 0 changed pixels outside the original 1920 × 1080 area over
+  three frames with the correction off. With it on, 113,008 changes fell outside that area,
+  with coverage in all four quarters. Rain varies, so the test checks extent. The same boundary
+  check passed at 67%. A separate drifting light pass also reached outside its original bounds.
+- **Custom scales.** The GPU tests create and evaluate Super Resolution and Ray Reconstruction
+  at 67%, 85%, 80%, 99% and 100%, including transitions into and out of DLAA.
+- **Tree wind.** At 1080p SDR, 67%, preset L, ray tracing and Frame Generation off, three paired
+  runs with a 50 m limit showed about 22% less frame-to-frame variation per pixel in one distant
+  canopy region. Larger patches gave mixed results. This measures motion as well as shimmer.
+  Unlimited remains the default.
+- **Ray tracing.** At 1080p SDR, Maximum with Ray Reconstruction, ReShade 6.9.1 and 2x Frame
+  Generation, the add-on redirected rays and copied the ambient occlusion results. Live scale
+  and mode changes were tested. The intermittent high-FPS flashes have no confirmed fix yet.

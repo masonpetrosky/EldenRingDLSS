@@ -1,9 +1,23 @@
 # Changelog
 
-## 0.4.2 (unreleased)
+## 0.4.2 (2026-12-20)
 
-- Correct the scene blur's sampling area when resting at a Site of Grace with DLSS upscaling.
-  At 50% render scale the transition previously enlarged the upper-left quarter of the world.
+**Requires ReShade 6.9 with full add-on support (API 21).** Use 6.9.1. When upgrading from
+0.4.1 on ReShade 6.8, replace both `ReShade64.asi` and `EldenRingDLSS.addon64`. Keep your INI files.
+
+- Fix rain and drifting light effects confined to the upper-left part of the screen while upscaling.
+  Correct the final blur when resting at a Site of Grace so it no longer zooms into that corner.
+- Fix custom render scales including 80% and 85% switching DLSS off. These use Quality at the
+  requested dimensions. The overlay now shows when texture mip bias needs a restart.
+- Fix missing custom shadow and ambient occlusion rays with ReShade 6.9. Report their actual activity.
+- Add `WindTreeDistance` in metres to the overlay and INI. Try 50 for distant tree shimmer.
+  The default of 0 keeps the original unlimited range.
+- Share jitter and reset history across DLSS and Frame Generation transitions. Pause interpolation
+  before display changes. Ignore unrelated graphics devices. High-FPS flashes and laptop DSR
+  freezes still need confirmation.
+- Fall back to game TAA on a known NGX CUDA descriptor error. F9 retries DLSS. Add explicit
+  `AllowProtonFG=1` for experimental testing on Wine or Proton. Off by default, untested on Linux.
+- Mark the bundled me3 profile offline. See the [support guide](docs/support.md) for test steps.
 
 ## 0.4.1 (2026-10-23)
 
