@@ -220,6 +220,7 @@ struct Config {
   // DLSS Frame Generation (frame_generation.hpp): 0 off (Streamline is not loaded), 2 to 6 the frame multiplier, -1
   // dynamic. Loading Streamline is decided at startup; the multiplier can change while the game runs.
   int frame_generation = 0;
+  bool allow_proton_fg = false;  // startup-only experimental opt-in
   // While upscaling, the water's screen-space reflections at the size the game uses at a 100% render scale
   // (water_ssr.hpp) instead of its share of it.
   bool water_reflections = true;
@@ -700,6 +701,7 @@ void LoadConfig() {
   g_config.object_blur = ReadInt(L"ObjectBlur", 0) != 0;
   g_config.reflex = ReadInt(L"Reflex", 0) != 0;
   const int frame_generation = ReadInt(L"FrameGeneration", 0);
+  g_config.allow_proton_fg = ReadInt(L"AllowProtonFG", 0) == 1;
   g_config.frame_generation = frame_generation < 0 ? -1 : frame_generation < 2 ? 0 : std::min(frame_generation, 6);
   g_config.water_reflections = ReadInt(L"WaterReflections", 1) != 0;
   g_npc_stage = std::clamp(ReadInt(L"NpcStage", 3), 1, 3);
@@ -2325,12 +2327,25 @@ void StartNvidia(ID3D12Device* device) {
 // here rather than on the NVIDIA thread; its NGX for DLSS-G starts before the add-on's. NGX keeps the DLL folder of
 // the first start for both (tools/fg_smoke: with separate folders the second one's feature is "not available"), so
 // nvngx_dlssg.dll lies next to nvngx_dlss.dll in the add-on's folder.
+bool IsWine() {
+  return GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "wine_get_version") != nullptr;
+}
+
+constexpr bool CanStartFg(int mode, bool wine, bool opt_in) {
+  return mode != 0 && (!wine || opt_in);
+}
+
 void StartFrameGeneration(ID3D12Device* device) {
   if (g_config.frame_generation == 0) return;
-  if (GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "wine_get_version") != nullptr) {
-    Log(reshade::log::level::warning, "Frame generation is not available under Wine or Proton.");
+  const bool wine = IsWine();
+  if (!CanStartFg(g_config.frame_generation, wine, g_config.allow_proton_fg)) {
+    Log(reshade::log::level::warning, "Frame generation skipped under Wine/Proton. Experimental opt-in requires "
+                                      "AllowProtonFG=1 and a restart.");
     return;
   }
+  if (wine)
+    Log(reshade::log::level::warning, "Experimental Wine/Proton frame generation requested. "
+                                      "If startup fails, set FrameGeneration=0 before relaunching.");
   const fs::path log_dir = g_addon_dir / L"streamline";
   std::error_code ec;
   fs::create_directories(log_dir, ec);
@@ -4094,11 +4109,10 @@ void LearnListKinds() {
 
 // Every named draw (no materials) of the frame, with its command list and thread, whether it follows an upscaled TAA
 // in its command list (corrected), and its viewport and targets as the game set them.
-void LogPass(command_list* cmd_list, const CmdData& data) {
+void LogPass(command_list* cmd_list, const CmdData& data, bool indirect = false) {
   if (g_passlog_frame.load() != g_frame.load()) return;
   const std::string name = data.pass == Pass::kTaa ? "TempAA" : PipelineName(data.current.handle);
-  if (name.empty()) return;
-  std::lock_guard lock(g_passlog_mutex);
+  if (name.empty() && !indirect) return;
   device* const dev = cmd_list->get_device();
   auto* const state = cmd_list->get_private_data<state_tracking>();
   char text[448];
@@ -4134,7 +4148,20 @@ void LogPass(command_list* cmd_list, const CmdData& data) {
   std::snprintf(text, sizeof(text), "list %04llx thread %5lu %s %-44s viewport %.0fx%.0f  target %ux%u  depth %ux%u%s",
                 static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(cmd_list) & 0xFFFF), GetCurrentThreadId(),
                 data.post_fix ? "fix" : "   ", name.c_str(), vw, vh, rw, rh, dw, dh, ids);
-  g_passlog.push_back(text);
+  rect sc = {};
+  if (state && !state->scissor_rects.empty()) sc = state->scissor_rects[0];
+  char tail[128];
+  std::snprintf(tail, sizeof(tail), "  scissor %d,%d-%d,%d%s%s", sc.left, sc.top, sc.right, sc.bottom,
+                data.dual ? " dual" : "", indirect ? " indirect" : "");
+  // OnExecuteCommandList takes the kind lock before the log lock. Never do the reverse here.
+  std::lock_guard lock(g_passlog_mutex);
+  if (g_passlog_frame.load() == g_frame.load()) g_passlog.emplace_back(std::string(text) + tail);
+}
+
+bool OnIndirect(command_list* cmd_list, indirect_command, resource, uint64_t, uint32_t, uint32_t) {
+  if (g_passlog_frame.load() != 0)
+    if (const auto* data = cmd_list->get_private_data<CmdData>()) LogPass(cmd_list, *data, true);
+  return false;
 }
 
 // --- Water reflections (water_ssr.hpp) ---------------------------------------------------------------------
@@ -6424,6 +6451,8 @@ void FrameGenerationOverlay() {
                         "Loads when the game starts: switching it on from off takes effect at the next start.");
   if (loaded)
     ImGui::Text("  %s", g_fg.status().c_str());
+  else if (g_config.frame_generation != 0 && !g_config.allow_proton_fg && IsWine())
+    ImGui::TextUnformatted("  Wine/Proton testing requires AllowProtonFG=1 in the ini and a restart.");
   else if (g_config.frame_generation != 0)
     ImGui::Text("  %s", g_fg.status() == "off" ? "takes effect at the next start of the game"
                                                  : ("unavailable: " + g_fg.status()).c_str());
@@ -6689,6 +6718,7 @@ BOOL APIENTRY DllMain(HMODULE module, DWORD reason, LPVOID) {
       reshade::register_event<reshade::addon_event::bind_index_buffer>(OnBindIndexBuffer);
       reshade::register_event<reshade::addon_event::draw_indexed>(OnDrawIndexed);
       reshade::register_event<reshade::addon_event::draw>(OnDraw);
+      reshade::register_event<reshade::addon_event::draw_or_dispatch_indirect>(OnIndirect);
       reshade::register_event<reshade::addon_event::dispatch>(OnDispatch);
       reshade::register_event<reshade::addon_event::dispatch_rays>(OnDispatchRays);
       reshade::register_event<reshade::addon_event::build_acceleration_structure>(OnBuildAccelerationStructure);

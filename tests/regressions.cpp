@@ -131,6 +131,9 @@ void CheckResourceDestruction() {
 }
 
 void CheckScaleTransitions() {
+  Check(!CanStartFg(0, true, true) && !CanStartFg(0, false, true), "opt-in alone must never load Streamline");
+  Check(!CanStartFg(2, true, false) && CanStartFg(2, true, true) && CanStartFg(2, false, false),
+        "only Wine requires the additional explicit opt-in for frame generation");
   Check(FeatureRenderSize(3840, 1920, 0.67f) == 2572 && FeatureRenderSize(2160, 1080, 0.67f) == 1448,
         "50% input must create a 67% feature at the requested size");
   Check(!AtRequestedRenderSize(3840, 1920, 0.67f), "transitional old size must not trigger shrinking the new feature");

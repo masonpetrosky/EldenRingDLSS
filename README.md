@@ -193,6 +193,7 @@ documents each key.
 | `ObjectBlur` | 0 | With the game's Motion Blur on, blur only moving objects, not camera turns. |
 | `Reflex` | 0 | NVIDIA Reflex low-latency mode (experimental). |
 | `FrameGeneration` | 0 | DLSS Frame Generation (experimental): 0 off, 2 to 6 frames shown per rendered frame (3 and up on RTX 50), -1 dynamic. Switching it on from 0 takes a restart. |
+| `AllowProtonFG` | 0 | Wine/Proton testing only. First confirm DLSS works without frame generation. To try 2x, set this to 1 and `FrameGeneration=2`, then restart. Restore both to 0 if startup fails. GPU, driver and signature checks still apply. Untested on Linux. |
 | `RayReconstruction` | 0 | DLSS Ray Reconstruction while the game's ray tracing is on (overlay checkbox). |
 | `RtShadowRayGen` | 4 | Under Ray Reconstruction: 4 = the add-on's own AO and sun shadow rays (temporal blue noise), 3 = the same with blue noise that does not spread over frames, 0 = the game's rays (1 and 2 are development options). |
 | `ToggleKey` | 120 | Virtual key code for the DLSS toggle (120 = F9; ignored while Alt, Ctrl or Shift is held). |
