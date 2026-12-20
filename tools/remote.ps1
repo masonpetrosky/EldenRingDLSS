@@ -6,8 +6,23 @@ param(
 )
 $ErrorActionPreference = 'Stop'
 $done = Join-Path $Folder 'remote.done'
-Remove-Item $done -ErrorAction SilentlyContinue
-Set-Content -Path (Join-Path $Folder 'remote.txt') -Value $Command -Encoding ascii
-for ($i = 0; $i -lt 300 -and -not (Test-Path $done); $i++) { Start-Sleep -Milliseconds 100 }
-if (-not (Test-Path $done)) { throw "No response to '$Command' (is the game running with the dev build?)" }
-Get-Content $done
+$request = Join-Path $Folder 'remote.txt'
+$pending = Join-Path $Folder ("remote-" + [guid]::NewGuid().ToString('N') + ".tmp")
+if (Test-Path -LiteralPath $request) { throw "The previous command is still pending in $Folder." }
+if (Test-Path -LiteralPath $done) { Remove-Item -LiteralPath $done }
+try {
+  # The render thread polls independently. Publish only a complete line.
+  [IO.File]::WriteAllText($pending, $Command + [Environment]::NewLine, [Text.Encoding]::ASCII)
+  [IO.File]::Move($pending, $request)
+} finally {
+  if (Test-Path -LiteralPath $pending) { Remove-Item -LiteralPath $pending }
+}
+$timer = [Diagnostics.Stopwatch]::StartNew()
+while ($timer.Elapsed.TotalSeconds -lt 30) {
+  if (Test-Path -LiteralPath $done) {
+    try { $line = [IO.File]::ReadAllText($done) } catch [IO.IOException] { $line = '' }
+    if ($line.EndsWith([string][char]10)) { return $line.TrimEnd() }
+  }
+  Start-Sleep -Milliseconds 30
+}
+throw "No response to '$Command'. Is the game running with the add-on?"
