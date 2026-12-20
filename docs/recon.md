@@ -681,6 +681,48 @@ misregistered frame as the whole world jumping; K smooths it. The jitter now com
 against the scene constants every frame (`jitterinfo`: "prev" matched 2266 times, other combinations are the stale
 frames). With it, M at 50% looked "perfect" at the grace; the everyday install moved to 50% with M.
 
+## Rest transition crop at Seaside Ruins (2026-12-16, fixed in 0.4.2)
+
+In offline 0.4.1 at 50% M, 4K HDR, ray tracing and frame generation off,
+two 60 fps recordings show a one-frame change to a 2.005x and 2.003x
+enlargement of the upper-left quarter of the world. The compass and
+prompts stay aligned. The normal view returns 2.45 and 2.43 seconds
+later, during fade-in. The earlier subpixel jitter fix addresses a
+separate symptom.
+
+The second capture has 142 sampled pass logs. Only samples 55–67 show
+the SceneBokeh sequence. Samples 54/55 bracket the jump at 11.47 s
+and 67/68 bracket its end at 13.90 s in the untrimmed recording.
+Submission order in sample 55 is ToneMap_PostOETFPS, PointSampleColor1
+and five SceneBokeh_DownSamplePS draws followed by SceneBokeh_SimpleBlurPS
+in the same list as the copy, then GXSimple_BlendUI_F. Three samples use
+SceneBokeh_SimpleBlurFadePS instead. Both blur variants write the
+tone-mapped scene target (5e77 on this run), with a 1920×1080 original
+viewport on a 3840×2160 target. The log's fix tag only indicated that
+the draw went through the correction path.
+
+The downsample uses the common b4 scale, which was already corrected.
+The final blur also has its own dynamicScreenPercentage array in pixel
+CB_BOKEH_PARAM (b0, byte 144). The live trace showed 0.5 on both axes
+for all three blur levels and all four fade levels. The post-upscale
+correction sets matching xy pairs to 1, preserving the reciprocal texel
+sizes in zw, weights and fade. Only the four SimpleBlur variants use
+this correction. The regression tests cover all four at 50%, 67% and
+100%, including rounding and leaving unrelated inputs alone.
+
+Local 4K clips in `captures/grace-camera-20261216` cover the full fade
+at 50% M. Run `python tools/check_grace_crop.py <clip>`. The tool tests
+the second edge backwards to compare against the uncropped scene again.
+The 0.4.1 clip `Seaside-Ruins-rest.mp4` reports 2.003× at 1.467 s and
+2.000× at 3.900 s (exit 1). On 0.4.2 `Seaside-Ruins-fixed.mp4` passes
+both edges (exit 0). Full-resolution landmark checks across the opening
+and returning frames in that clip gave 1.0013× and 0.9998×. The usual
+camera move, blur, fade and rest menu remain visible. At frame 12000
+the game still reported zero DLSS evaluation failures, with 4K 239.99 Hz
+and full-range 10-bit HDR10. The other scales have automated coverage
+only. For new recordings include the whole fade and both stable views
+(exit 2 if inconclusive), and supply `--scale 0.67` for 67%.
+
 ## Other characters have no motion vectors (2026-10-11)
 
 The user noticed enemies looking blurry around the edges with DLSS. A TAA input dump (remote `mv 4 enemy`, camera

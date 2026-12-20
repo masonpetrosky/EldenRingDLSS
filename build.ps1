@@ -24,7 +24,16 @@ Enter-VsDevShell -VsInstallPath $vs -SkipAutomaticLocation -DevCmdArguments '-ar
 Push-Location $PSScriptRoot
 try {
   $buildTests = if ($Tests) { 'ON' } else { 'OFF' }
-  cmake -S . -B build -G Ninja "-DCMAKE_BUILD_TYPE=$Config" "-DERDLSS_BUILD_TESTS=$buildTests"
+  # A Visual Studio update can remove the exact toolset Ninja cached.
+  $configure = @()
+  if (Test-Path -LiteralPath build/CMakeCache.txt) {
+    $compiler = Select-String -LiteralPath build/CMakeCache.txt -Pattern '^CMAKE_CXX_COMPILER:FILEPATH=(.+)$'
+    if ($compiler -and -not (Test-Path -LiteralPath $compiler.Matches[0].Groups[1].Value -PathType Leaf)) {
+      Write-Host 'Cached compiler no longer exists. Detecting the installed toolset.'
+      $configure += '--fresh'
+    }
+  }
+  cmake @configure -S . -B build -G Ninja "-DCMAKE_BUILD_TYPE=$Config" "-DERDLSS_BUILD_TESTS=$buildTests"
   if ($LASTEXITCODE) { throw 'CMake configure failed.' }
   cmake --build build
   if ($LASTEXITCODE) { throw 'Build failed.' }

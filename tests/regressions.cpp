@@ -23,6 +23,35 @@ void Check(bool ok, const char* description) {
   ++checks;
 }
 
+void CheckRestBlur() {
+  Check(BokehLevels("SceneBokeh_DownSamplePS") == 0 && BokehLevels("PointSampleColor1") == 0 &&
+            BokehLevels("SceneBokeh_SimpleBlurPS_extra") == 0, "restrict the change to final scene blur passes");
+  for (const char* name : {"SceneBokeh_SimpleBlurPS", "SceneBokeh_SimpleBlurCBPS",
+                           "SceneBokeh_SimpleBlurFadePS", "SceneBokeh_SimpleBlurCBFadePS"}) {
+    const uint32_t n = BokehLevels(name);
+    Check(n == (std::strstr(name, "Fade") ? 4u : 3u), "blur and fade read three and four levels respectively");
+    for (const float scale : {0.5f, 0.67f, 1.0f}) {
+      const float sx = EngineRenderSize(3840, scale) / 3840.0f, sy = EngineRenderSize(2160, scale) / 2160.0f;
+      float values[16] = {};
+      for (int i = 0; i < 4; ++i) {
+        const float w = static_cast<float>(960 >> i), h = static_cast<float>((540 + (1 << i) - 1) >> i);
+        values[4*i] = std::round(w * sx) / w;
+        values[4*i + 1] = std::round(h * sy) / h;
+        values[4*i + 2] = 1 / w;
+        values[4*i + 3] = 1 / h;
+      }
+      float expected[16];
+      std::memcpy(expected, values, sizeof(values));
+      for (uint32_t i = 0; i < n; ++i) expected[4*i] = expected[4*i + 1] = 1;
+      Check(FixBokehScales(values, n, sx, sy) == (scale < 1), "only reduced render sizes need adjustment");
+      Check(std::memcmp(values, expected, sizeof(values)) == 0, "use full scene and preserve texel sizes and padding");
+      Check(!FixBokehScales(values, n, sx, sy), "a repeated post pass must be a no-op");
+    }
+  }
+  float unrelated[16] = {0.5f, 0.33f, 0, 0, 0, 0, 0, 0, 1, 1, 0, 0, NAN, 0.5f, 0, 0};
+  Check(!FixBokehScales(unrelated, 4, 0.5f, 0.5f), "ignore mismatched, unused, native and invalid pairs");
+}
+
 void CheckRrTransitions() {
   g_config.enabled = true;
   g_config.ray_reconstruction = true;
@@ -715,6 +744,7 @@ void CheckGameExe(const std::wstring& path) {
 
 int wmain(int argc, wchar_t** argv) {
   try {
+    CheckRestBlur();
     CheckRrTransitions();
     CheckResourceDestruction();
     CheckScaleTransitions();

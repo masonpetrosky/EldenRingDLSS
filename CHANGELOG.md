@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.4.2 (unreleased)
+
+- Correct the scene blur's sampling area when resting at a Site of Grace with DLSS upscaling.
+  At 50% render scale the transition previously enlarged the upper-left quarter of the world.
+
 ## 0.4.1 (2026-10-23)
 
 Fixes:

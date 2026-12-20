@@ -1438,6 +1438,29 @@ bool EditBoundConstants(command_list* cmd_list, shader_stage stage, uint32_t reg
 
 bool IsShare(float v) { return v > 0.2f && v < 0.999f; }
 
+// Unlike SceneBokeh_DownSamplePS (handled by cbPostProcessCommon), the final blur uses its own
+// dynamicScreenPercentage[4] in CB_BOKEH_PARAM (pixel b0, byte 144). xy multiply sample UVs, zw are
+// reciprocal texture sizes for half-texel clamps. The fade variant blends in a fourth level.
+constexpr uint32_t BokehLevels(std::string_view name) {
+  if (name == "SceneBokeh_SimpleBlurPS" || name == "SceneBokeh_SimpleBlurCBPS") return 3;
+  if (name == "SceneBokeh_SimpleBlurFadePS" || name == "SceneBokeh_SimpleBlurCBFadePS") return 4;
+  return 0;
+}
+
+bool FixBokehScales(float* levels, uint32_t count, float sx, float sy) {
+  if (!IsShare(sx) || !IsShare(sy) || (count != 3 && count != 4)) return false;
+  bool changed = false;
+  for (uint32_t i = 0; i < count; ++i) {
+    float* p = levels + 4 * i;
+    // The lower levels are rounded to whole pixels. Leave unrelated and already full-size pairs alone.
+    if (IsShare(p[0]) && IsShare(p[1]) && std::fabs(p[0] - sx) <= 0.02f && std::fabs(p[1] - sy) <= 0.02f) {
+      p[0] = p[1] = 1.0f;
+      changed = true;
+    }
+  }
+  return changed;
+}
+
 // Reads the constant buffer bound to `reg` of `stage` (its first 4 KB at most).
 bool ReadBoundConstants(command_list* cmd_list, shader_stage stage, uint32_t reg, std::vector<float>* values) {
   buffer_range range = {};
@@ -1799,6 +1822,26 @@ void CorrectPostPassImpl(command_list* cmd_list, CmdData& data, bool compute, Dr
                                            std::to_string(r.right) + "," + std::to_string(r.bottom) + ", viewport " +
                                            std::to_string(static_cast<int>(state->viewports[0].width)) + ", target " +
                                            std::to_string(tw) + "x" + std::to_string(th));
+    }
+  }
+  if (const uint32_t levels = BokehLevels(name); levels != 0) {
+    float before[16] = {};
+    int step = 0;
+    const bool adjusted = EditBoundConstants(cmd_list, shader_stage::pixel, 0, 144, levels * 4, [&](float* v) {
+      std::memcpy(before, v, levels * 4 * sizeof(float));
+      return FixBokehScales(v, levels, sx, sy);
+    }, &step);
+    fixed |= adjusted;
+    static std::atomic<unsigned> logged{0};
+    const unsigned bit = 1u << (levels + (adjusted ? 0 : 2));
+    if (!(logged.fetch_or(bit) & bit)) {
+      char line[300];
+      std::snprintf(line, sizeof(line),
+                    "%s: scene %.4fx%.4f, blur inputs (%.4f %.4f) (%.4f %.4f) (%.4f %.4f) (%.4f %.4f), "
+                    "%u levels, %s (step %d)",
+                    name.c_str(), sx, sy, before[0], before[1], before[4], before[5], before[8], before[9],
+                    before[12], before[13], levels, adjusted ? "expanded to full size" : "unchanged", step);
+      Log(reshade::log::level::info, line);
     }
   }
   if (name == "Sample13Weight" && new_vp[0] != 0) {
