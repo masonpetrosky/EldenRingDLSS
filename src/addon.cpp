@@ -135,6 +135,7 @@ struct __declspec(uuid("2b0f6a0e-6a47-4c2b-9d2a-5b3c6a1f9e11")) CmdData {
   // whole list when its kind was seen submitted after the TAA's), sized for the scene's share `post_scale` of the
   // `out_width` x `out_height` targets.
   bool post_fix = false;
+  bool indirect_viewport = false;  // temporarily overridden for an ExecuteIndirect particle draw
   float post_scale[2] = {1, 1};
   uint32_t out_width = 0, out_height = 0;
   // The kind of list: the pipeline of its first draw or dispatch (one engine job records one list).
@@ -4135,7 +4136,7 @@ void LearnListKinds() {
 
 // Every named draw (no materials) of the frame, with its command list and thread, whether it follows an upscaled TAA
 // in its command list (corrected), and its viewport and targets as the game set them.
-void LogPass(command_list* cmd_list, const CmdData& data, bool indirect = false) {
+void LogPass(command_list* cmd_list, const CmdData& data, bool indirect = false, bool expanded = false) {
   if (g_passlog_frame.load() != g_frame.load()) return;
   const std::string name = data.pass == Pass::kTaa ? "TempAA" : PipelineName(data.current.handle);
   if (name.empty() && !indirect) return;
@@ -4178,15 +4179,79 @@ void LogPass(command_list* cmd_list, const CmdData& data, bool indirect = false)
   if (state && !state->scissor_rects.empty()) sc = state->scissor_rects[0];
   char tail[128];
   std::snprintf(tail, sizeof(tail), "  scissor %d,%d-%d,%d%s%s", sc.left, sc.top, sc.right, sc.bottom,
-                data.dual ? " dual" : "", indirect ? " indirect" : "");
+                data.dual ? " dual" : "", expanded ? " indirect expanded to target" : indirect ? " indirect" : "");
   // OnExecuteCommandList takes the kind lock before the log lock. Never do the reverse here.
   std::lock_guard lock(g_passlog_mutex);
   if (g_passlog_frame.load() == g_frame.load()) g_passlog.emplace_back(std::string(text) + tail);
 }
 
+// Rain and falling particles are issued with ExecuteIndirect. ReShade's D3D12 event does not
+// include the signature or count buffer, so leave the original GPU command intact. These specific
+// effects draw onto the full scene after TAA, and can be the first draw in their command list.
+bool IsWeatherDraw(std::string_view name) {
+  return name == "PS_VFX_SingleTextureCheapAboveShadow" || name == "PS_VFX_SingleTextureCheapGlowAboveShadow";
+}
+
+bool WeatherViewport(const CmdData& data, const viewport& vp, const rect& sc, uint32_t width, uint32_t height) {
+  if (!data.post_fix || (data.has_taa && !data.dlss_applied) || (data.kind_state != 0 && data.kind_state != 2) ||
+      width != data.out_width || height != data.out_height || !width || !height ||
+      vp.x != 0 || vp.y != 0 || sc.left != 0 || sc.top != 0 ||
+      !IsShare(data.post_scale[0]) || !IsShare(data.post_scale[1]))
+    return false;
+  const float w = std::round(width * data.post_scale[0]), h = std::round(height * data.post_scale[1]);
+  return std::fabs(vp.width - w) <= 1 && std::fabs(vp.height - h) <= 1 &&
+         ((std::fabs(sc.right - w) <= 1 && std::fabs(sc.bottom - h) <= 1) ||
+          (sc.right == static_cast<int>(width) && sc.bottom == static_cast<int>(height)));
+}
+
+// ReShade tracks the game's own binds. Restore its latest values before any other graphics
+// draw on this list, including when the game changed just one of the two in between.
+void RestoreIndirectViewport(command_list* cmd_list, CmdData& data) {
+  if (!data.indirect_viewport) return;
+  data.indirect_viewport = false;
+  const auto* state = cmd_list->get_private_data<state_tracking>();
+  if (!state) return;
+  if (!state->viewports.empty())
+    cmd_list->bind_viewports(0, static_cast<uint32_t>(state->viewports.size()), state->viewports.data());
+  if (!state->scissor_rects.empty())
+    cmd_list->bind_scissor_rects(0, static_cast<uint32_t>(state->scissor_rects.size()), state->scissor_rects.data());
+}
+
+std::atomic<bool> g_indirect_fx{true};
+std::atomic<uint64_t> g_weather_draws{0};
+
+bool ExpandWeatherDraw(command_list* cmd_list, CmdData& data) {
+  if (!g_indirect_fx || !DlssEnabled() || g_config.render_scale >= 1.0f || !g_post_fix ||
+      !IsWeatherDraw(PipelineName(data.current.handle)))
+    return false;
+  const auto* state = cmd_list->get_private_data<state_tracking>();
+  if (!state || state->viewports.size() != 1 || state->scissor_rects.size() != 1 ||
+      state->render_targets.empty() || state->render_targets[0] == 0) return false;
+  auto* dev = cmd_list->get_device();
+  const resource target = dev->get_resource_from_view(state->render_targets[0]);
+  if (!target.handle || target.handle != g_taa_source.load()) return false;
+  SignList(cmd_list, data, true);
+  const auto td = dev->get_resource_desc(target);
+  const auto vp = state->viewports[0];
+  if (!WeatherViewport(data, vp, state->scissor_rects[0], td.texture.width, td.texture.height)) return false;
+
+  // No edits to shared particle buffers or to the simulation dispatch are needed.
+  const viewport full = {0, 0, static_cast<float>(td.texture.width), static_cast<float>(td.texture.height),
+                         vp.min_depth, vp.max_depth};
+  const rect sc = {0, 0, static_cast<int32_t>(td.texture.width), static_cast<int32_t>(td.texture.height)};
+  cmd_list->bind_viewports(0, 1, &full);
+  cmd_list->bind_scissor_rects(0, 1, &sc);
+  data.indirect_viewport = true;
+  ++g_weather_draws;
+  return true;
+}
+
 bool OnIndirect(command_list* cmd_list, indirect_command, resource, uint64_t, uint32_t, uint32_t) {
-  if (g_passlog_frame.load() != 0)
-    if (const auto* data = cmd_list->get_private_data<CmdData>()) LogPass(cmd_list, *data, true);
+  auto* const data = cmd_list->get_private_data<CmdData>();
+  if (!data) return false;
+  RestoreIndirectViewport(cmd_list, *data);
+  const bool expanded = ExpandWeatherDraw(cmd_list, *data);
+  if (g_passlog_frame.load() != 0) LogPass(cmd_list, *data, true, expanded);
   return false;
 }
 
@@ -4514,6 +4579,7 @@ bool OnDrawIndexed(command_list* cmd_list, uint32_t index_count, uint32_t instan
                    int32_t vertex_offset, uint32_t first_instance) {
   auto* const data = cmd_list->get_private_data<CmdData>();
   if (data == nullptr) return false;
+  RestoreIndirectViewport(cmd_list, *data);
   SignList(cmd_list, *data, true);
   ProfileWork(cmd_list, *data, 1);
   if (g_burst_armed.load()) CheckBurst(PipelineName(data->current.handle));
@@ -4849,6 +4915,7 @@ bool OnDraw(command_list* cmd_list, uint32_t vertex_count, uint32_t instance_cou
             uint32_t first_instance) {
   auto* const data = cmd_list->get_private_data<CmdData>();
   if (data == nullptr) return false;
+  RestoreIndirectViewport(cmd_list, *data);
   SignList(cmd_list, *data, true);
   ProfileWork(cmd_list, *data, 1);
   if (g_burst_armed.load()) CheckBurst(PipelineName(data->current.handle));
@@ -6381,6 +6448,10 @@ void OnReshadePresent(effect_runtime* runtime) {
     // prect on|off: the screen copy's rectangle of particle effects after the TAA
     if (!arg.empty()) g_screen_rect_fix = arg != "off";
     result = std::string("screen copy rectangles ") + (g_screen_rect_fix.load() ? "on" : "off");
+  } else if (command == "indirectfx") {
+    if (!arg.empty()) g_indirect_fx = arg != "off" && arg != "0";
+    result = std::string("weather correction ") + (g_indirect_fx.load() ? "on" : "off") + ", expanded " +
+             std::to_string(g_weather_draws.load()) + " draws";
   } else if (command == "psizes") {
     // psizes on|off: the scanned render-size constants of particles after the TAA (FixParticleSizes)
     if (!arg.empty()) g_particle_sizes = arg != "off";

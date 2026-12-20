@@ -23,6 +23,49 @@ void Check(bool ok, const char* description) {
   ++checks;
 }
 
+void CheckWeatherParticles() {
+  Check(IsWeatherDraw("PS_VFX_SingleTextureCheapAboveShadow") &&
+            IsWeatherDraw("PS_VFX_SingleTextureCheapGlowAboveShadow") &&
+            !IsWeatherDraw("CS_VFX_StandardParticleForce") && !IsWeatherDraw("CS_VFX_StandardParticleForceYurayura") &&
+            !IsWeatherDraw("PS_VFX_SingleTextureCheapAboveShadowExtra") && !IsWeatherDraw(""),
+        "limit indirect corrections to identified weather draws");
+  for (const auto [width, height] : {std::pair{1920u, 1080u}, {2560u, 1440u}, {2880u, 1800u},
+                                    {3440u, 1440u}, {3840u, 2160u}}) {
+    for (const float scale : {0.5f, 0.67f, 0.85f, 0.99f, 1.0f}) {
+      const auto w = static_cast<int32_t>(EngineRenderSize(width, scale));
+      const auto h = static_cast<int32_t>(EngineRenderSize(height, scale));
+      CmdData data;
+      data.post_fix = data.dual = true;
+      data.kind_state = 0;  // rain is the first command in a previously unseen list
+      data.out_width = width;
+      data.out_height = height;
+      data.post_scale[0] = float(w) / width;
+      data.post_scale[1] = float(h) / height;
+      const viewport vp = {0, 0, float(w), float(h), 0, 1};
+      const rect sc{0, 0, w, h};
+      Check(WeatherViewport(data, vp, sc, width, height) == (scale < 1), "expand a reduced first rain draw only");
+      data.kind_state = 2;
+      Check(WeatherViewport(data, vp, sc, width, height) == (scale < 1), "recognize learned after-TAA lists");
+      Check(!WeatherViewport(data, vp, {0, 0, w - 10, h}, width, height) &&
+                !WeatherViewport(data, vp, {1, 0, w, h}, width, height) &&
+                !WeatherViewport(data, vp, sc, width / 2, height / 2),
+            "preserve partial scissors, offscreen targets and subregions");
+      for (int before : {1, 3, 4}) {
+        data.kind_state = before;
+        Check(!WeatherViewport(data, vp, sc, width, height), "never override a pre-TAA or mixed list");
+      }
+      data.kind_state = 2;
+      data.has_taa = true;
+      Check(!WeatherViewport(data, vp, sc, width, height), "skip a list before DLSS has written its result");
+      data.dlss_applied = true;
+      Check(WeatherViewport(data, vp, {0, 0, int(width), int(height)}, width, height) == (scale < 1),
+            "expand a scaled weather viewport with a full scissor");
+      data.post_fix = false;
+      Check(!WeatherViewport(data, vp, sc, width, height), "preserve the engine's native path");
+    }
+  }
+}
+
 void CheckRestBlur() {
   Check(BokehLevels("SceneBokeh_DownSamplePS") == 0 && BokehLevels("PointSampleColor1") == 0 &&
             BokehLevels("SceneBokeh_SimpleBlurPS_extra") == 0, "restrict the change to final scene blur passes");
@@ -788,6 +831,7 @@ void CheckGameExe(const std::wstring& path) {
 int wmain(int argc, wchar_t** argv) {
   try {
     CheckRestBlur();
+    CheckWeatherParticles();
     CheckRrTransitions();
     CheckResourceDestruction();
     CheckScaleTransitions();
