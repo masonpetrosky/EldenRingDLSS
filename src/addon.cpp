@@ -671,6 +671,13 @@ std::mutex g_rt_ao_mutex;
 resource g_rt_ao_copy = {0};                  // the shadow output copied after our dispatch, under g_rt_ao_mutex
 std::atomic<uint64_t> g_rt_ao_copy_frame{0};  // frame of the last copy + 1 (0: none)
 
+// A requested mode does not prove the replacement shader ran. Only the custom shadow dispatch
+// produces this copy, and the overlay can be recorded one frame later.
+bool CustomRaysRecent() {
+  const uint64_t stamp = g_rt_ao_copy_frame.load();
+  return stamp && stamp >= g_frame.load();
+}
+
 // --- Configuration -----------------------------------------------------------------------------------------
 
 int ReadInt(const wchar_t* key, int fallback) {
@@ -2130,6 +2137,8 @@ bool ReplaceTaa(command_list* cmd_list, CmdData& data, const float screen[2]) {
                   g_config.game_sharpening ? "on" : "off", g_applied_mip_bias,
                   static_cast<unsigned long long>(g_biased_samplers.load()));
     Log(reshade::log::level::info, std::string(text) + "; " + g_taa_jitter.status());
+    if (frames > 1 && OurAoActive() && !CustomRaysRecent())
+      Log(reshade::log::level::warning, "Ray Reconstruction is running without recent custom shadow output.");
   }
   return true;
 }
@@ -2446,6 +2455,7 @@ void OnDestroyDevice(device* dev) {
     std::lock_guard ao_lock(g_rt_ao_mutex);
     if (g_rt_ao_copy != 0) dev->destroy_resource(g_rt_ao_copy);
     g_rt_ao_copy = {0};
+    g_rt_ao_copy_frame = 0;
   }
   DestroyMask(dev);
   if (g_mask_pipeline != 0) dev->destroy_pipeline(g_mask_pipeline);
@@ -5073,8 +5083,8 @@ bool SkipThisFrame(uint32_t interval, uint32_t group) {
   return interval > 1 && (group + g_frame.load()) % interval != 0;
 }
 
-// The game's large upload buffers (its per-frame constant and instance ring) by GPU address, for build inputs whose
-// address ReShade does not resolve to a resource (it then passes resource 0 and the address as the offset).
+// ReShade API 21 supplies GPU addresses for instance and shader tables. Keep the game's large
+// upload buffers (per-frame constants and instances) indexed by address for these CPU reads.
 struct UploadBuffer {
   uint64_t address = 0, size = 0;
   resource buffer = {0};
@@ -5131,10 +5141,10 @@ void OnDestroyResource(device* dev, resource res) {
 
 // The buffer and offset of `size` bytes at `buffer`/`offset` as ReShade passed them, or false.
 bool ResolveUpload(resource* buffer, uint64_t* offset, uint64_t size) {
-  if (*buffer != 0) return true;
+  if (!*offset || !size) return false;
   std::lock_guard lock(g_upload_mutex);
   for (const UploadBuffer& b : g_upload_buffers)
-    if (*offset >= b.address && *offset + size <= b.address + b.size) {
+    if (b.address && *offset >= b.address && size <= b.size && *offset - b.address <= b.size - size) {
       *buffer = b.buffer;
       *offset -= b.address;
       return true;
@@ -5155,8 +5165,8 @@ void UpdateBlasDistances(device* dev, const acceleration_structure_build_input& 
     std::memcpy(camera, g_camera_pos, sizeof(camera));
   }
   const size_t bytes = size_t{in.instances.count} * 64;
-  resource buffer = in.instances.buffer;
-  uint64_t offset = in.instances.offset;
+  resource buffer = {0};
+  uint64_t offset = in.instances.gpu_address;
   void* mapped = nullptr;
   if (!ResolveUpload(&buffer, &offset, bytes) ||
       !dev->map_buffer_region(buffer, offset, bytes, map_access::read_only, &mapped) || mapped == nullptr) {
@@ -5348,12 +5358,10 @@ std::mutex g_rt_samples_mutex;
 RayGenFields g_rt_game_fields;                 // under g_rt_samples_mutex: the last seen before the edit
 std::vector<RayGenFields> g_rt_seen_fields;    // under g_rt_samples_mutex: the distinct sets seen (at most 8)
 
-bool ResolveUpload(resource* buffer, uint64_t* offset, uint64_t size);
-
 std::atomic<uint64_t> g_rt_sample_no_record{0};
 
-void EditRayGenSamples(device* dev, resource raygen, uint64_t raygen_offset, uint64_t raygen_size) {
-  // ReShade passes resource 0 and the GPU address as the offset when it does not know the shader table's buffer.
+void EditRayGenSamples(device* dev, uint64_t raygen_offset, uint64_t raygen_size) {
+  resource raygen = {0};
   void* record = nullptr;
   if (raygen_size < 40 || raygen_size > 4096 || !ResolveUpload(&raygen, &raygen_offset, raygen_size) ||
       !dev->map_buffer_region(raygen, raygen_offset, raygen_size, map_access::read_only, &record)) {
@@ -5611,18 +5619,19 @@ void WriteFrameIndex(command_list* cmd_list) {
 // Routes the game's ray generation dispatches: rtgen 1 (the exact port) always, 2-4 only while Ray Reconstruction
 // runs (OurAoActive); otherwise the game's own shaders run. True when the game's dispatch is to be skipped: the sun
 // shadows ran with our shader instead, or the game's half-size AO is not needed.
-bool RouteRayGen(command_list* cmd_list, resource raygen, uint64_t raygen_offset, uint64_t raygen_size, resource miss,
-                 uint64_t miss_offset, uint64_t miss_size, uint64_t miss_stride, resource hit, uint64_t hit_offset,
-                 uint64_t hit_size, uint64_t hit_stride, resource callable, uint64_t callable_offset,
-                 uint64_t callable_size, uint64_t callable_stride, uint32_t width, uint32_t height, uint32_t depth) {
+bool RouteRayGen(command_list* cmd_list, uint64_t raygen_address, uint64_t raygen_size,
+                 uint64_t miss_address, uint64_t miss_size, uint64_t miss_stride,
+                 uint64_t hit_address, uint64_t hit_size, uint64_t hit_stride,
+                 uint64_t callable_address, uint64_t callable_size, uint64_t callable_stride,
+                 uint32_t width, uint32_t height, uint32_t depth) {
   const int mode = g_rt_shadow_raygen.load();
   const bool our_ao = OurAoActive();
   if (mode == 0 || (mode >= 2 && !our_ao) || raygen_size < D3D12_SHADER_IDENTIFIER_SIZE_IN_BYTES ||
       raygen_size > kRayGenSlotBytes)
     return false;
   device* const dev = cmd_list->get_device();
-  resource buffer = raygen;
-  uint64_t offset = raygen_offset;
+  resource buffer = {0};
+  uint64_t offset = raygen_address;
   void* mapped = nullptr;
   if (!ResolveUpload(&buffer, &offset, raygen_size) ||
       !dev->map_buffer_region(buffer, offset, raygen_size, map_access::read_only, &mapped)) {
@@ -5633,7 +5642,7 @@ bool RouteRayGen(command_list* cmd_list, resource raygen, uint64_t raygen_offset
   std::memcpy(record, mapped, static_cast<size_t>(raygen_size));
   dev->unmap_buffer_region(buffer);
   if (erdlss::rt_pipeline::IsGameAo(record)) {
-    if (!our_ao) return false;
+    if (!our_ao || !EnsureRayGenRing(dev) || !dev->get_resource_gpu_address(g_raygen_ring)) return false;
     ++g_rt_ao_skipped;
     return true;
   }
@@ -5643,29 +5652,31 @@ bool RouteRayGen(command_list* cmd_list, resource raygen, uint64_t raygen_offset
                                   : erdlss::ShadowRayGen::kPortAo;
   uint8_t id[D3D12_SHADER_IDENTIFIER_SIZE_IN_BYTES];
   if (!erdlss::rt_pipeline::Replacement(record, wanted, id) || !EnsureRayGenRing(dev)) return false;
+  const uint64_t ring_address = dev->get_resource_gpu_address(g_raygen_ring);
+  if (!ring_address) return false;
   if (wanted == erdlss::ShadowRayGen::kPortAoTemporal) WriteFrameIndex(cmd_list);
   std::memcpy(record, id, sizeof(id));  // the local root arguments after the identifier stay the game's
   const uint64_t slot = (g_raygen_ring_next++ % kRayGenSlots) * uint64_t{kRayGenSlotBytes};
   std::memcpy(g_raygen_ring_mapped + slot, record, static_cast<size_t>(raygen_size));
-  cmd_list->dispatch_rays(g_raygen_ring, slot, raygen_size, miss, miss_offset, miss_size, miss_stride, hit, hit_offset,
-                          hit_size, hit_stride, callable, callable_offset, callable_size, callable_stride, width,
-                          height, depth);
+  cmd_list->dispatch_rays(ring_address + slot, raygen_size, miss_address, miss_size, miss_stride,
+                          hit_address, hit_size, hit_stride, callable_address, callable_size, callable_stride,
+                          width, height, depth);
   ++g_rt_raygen_redirects;
   if (our_ao) CopyShadowOutput(cmd_list, width, height);
   return true;
 }
 
-bool OnDispatchRays(command_list* cmd_list, resource raygen, uint64_t raygen_offset, uint64_t raygen_size,
-                    resource miss, uint64_t miss_offset, uint64_t miss_size, uint64_t miss_stride, resource hit,
-                    uint64_t hit_offset, uint64_t hit_size, uint64_t hit_stride, resource callable,
-                    uint64_t callable_offset, uint64_t callable_size, uint64_t callable_stride, uint32_t width,
-                    uint32_t height, uint32_t depth) {
+bool OnDispatchRays(command_list* cmd_list, uint64_t raygen_address, uint64_t raygen_size,
+                    uint64_t miss_address, uint64_t miss_size, uint64_t miss_stride,
+                    uint64_t hit_address, uint64_t hit_size, uint64_t hit_stride,
+                    uint64_t callable_address, uint64_t callable_size, uint64_t callable_stride,
+                    uint32_t width, uint32_t height, uint32_t depth) {
   auto* const data = cmd_list->get_private_data<CmdData>();
   if (data == nullptr) return false;
   ProfileWork(cmd_list, *data, 3);
   ++g_rt_rays;
   g_last_rays_frame = g_frame.load();
-  EditRayGenSamples(cmd_list->get_device(), raygen, raygen_offset, raygen_size);
+  EditRayGenSamples(cmd_list->get_device(), raygen_address, raygen_size);
   const int mode = g_rt_random_mode.load();
   bool logging;
   {
@@ -5696,9 +5707,9 @@ bool OnDispatchRays(command_list* cmd_list, resource raygen, uint64_t raygen_off
     }
   }
   if ((g_rt_skip.load() & 4) != 0) return true;
-  return RouteRayGen(cmd_list, raygen, raygen_offset, raygen_size, miss, miss_offset, miss_size, miss_stride, hit,
-                     hit_offset, hit_size, hit_stride, callable, callable_offset, callable_size, callable_stride, width,
-                     height, depth);
+  return RouteRayGen(cmd_list, raygen_address, raygen_size, miss_address, miss_size, miss_stride,
+                     hit_address, hit_size, hit_stride, callable_address, callable_size, callable_stride,
+                     width, height, depth);
 }
 
 bool KeyPressed(int vk) {
@@ -6366,7 +6377,8 @@ void OnReshadePresent(effect_runtime* runtime) {
     if (!arg.empty()) g_rt_shadow_raygen = std::clamp(std::atoi(arg.c_str()), 0, 4);
     result = "shadow ray generation " + std::to_string(g_rt_shadow_raygen.load()) + "; " +
              erdlss::rt_pipeline::Status() + "; redirected " + std::to_string(g_rt_raygen_redirects.load()) + ", unmapped " +
-             std::to_string(g_rt_raygen_unmapped.load()) + "; our AO " + (OurAoActive() ? "on" : "off") +
+             std::to_string(g_rt_raygen_unmapped.load()) + "; our AO " +
+             (OurAoActive() ? (CustomRaysRecent() ? "on" : "waiting for output") : "off") +
              ": game AO dispatches skipped " + std::to_string(g_rt_ao_skipped.load()) + ", copies " +
              std::to_string(g_rt_ao_copies.load()) + " (failed " + std::to_string(g_rt_ao_copy_failed.load()) +
              "), drawn " + std::to_string(g_ao_upscales.load()) + "; frame index writes " +
@@ -6594,7 +6606,8 @@ void OnOverlay(effect_runtime* runtime) {
     else if (!rr_running)
       state = "  starting";
     else if (OurAoActive())
-      state = "  running, with the add-on's rays";
+      state = CustomRaysRecent() ? "  running, with the add-on's rays"
+                                 : "  running, waiting for the add-on's shadow output";
     ImGui::TextUnformatted(state);
   } else if (DlssEnabled() && g_nvidia_ready && g_dlss.rr_available() && RayTracingActive()) {
     ImGui::TextUnformatted("  recommended: the game's ray tracing is on");

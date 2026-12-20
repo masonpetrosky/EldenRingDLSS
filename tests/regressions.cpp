@@ -152,6 +152,40 @@ void CheckRrTransitions() {
   g_rt_raw = false;
 }
 
+void CheckRayTableAddresses() {
+  // ReShade 6.9 supplies each table's absolute GPU address. No resource handle precedes it.
+  static_assert(RESHADE_API_VERSION >= 21);
+  const auto previous_frame = g_frame.load();
+  g_frame = 100;
+  g_rt_ao_copy_frame = 0;
+  Check(!CustomRaysRecent(), "requested RR mode alone cannot confirm a shadow dispatch");
+  g_rt_ao_copy_frame = 101;
+  Check(CustomRaysRecent(), "shadow dispatch in current frame");
+  g_frame = 101;
+  Check(CustomRaysRecent(), "shadow dispatch in previous frame");
+  g_frame = 102;
+  Check(!CustomRaysRecent(), "stale shadow result is not active");
+  g_rt_ao_copy_frame = 0;
+  g_frame = previous_frame;
+  const resource ring{0x12345678};
+  constexpr uint64_t base = 0x123456780000ull;
+  g_upload_buffers.push_back({base, 65536, ring});
+  resource actual = {0};
+  uint64_t address = base;
+  Check(ResolveUpload(&actual, &address, 64) && actual == ring && address == 0, "resolve first ray record");
+  address = base + 65536 - 64;
+  Check(ResolveUpload(&actual, &address, 64) && actual == ring && address == 65472, "resolve final ray record");
+  for (const auto invalid : {uint64_t{0}, base - 1, base + 65536 - 63, UINT64_MAX - 16}) {
+    address = invalid;
+    actual = {0};
+    Check(!ResolveUpload(&actual, &address, 64) && actual == 0 && address == invalid, "reject invalid ray record");
+  }
+  address = base;
+  Check(!ResolveUpload(&actual, &address, 0) && !ResolveUpload(&actual, &address, 65537), "reject invalid table size");
+  OnDestroyResource(nullptr, ring);
+  Check(!ResolveUpload(&actual, &address, 64), "a destroyed ring is no longer addressable");
+}
+
 void CheckResourceDestruction() {
   const resource destroyed{0x12345000}, other{0x23456000};
   g_depth = g_depth_copy = g_motion_src = g_emissive = g_half_depth = g_taa_source = destroyed.handle;
@@ -833,6 +867,7 @@ int wmain(int argc, wchar_t** argv) {
     CheckRestBlur();
     CheckWeatherParticles();
     CheckRrTransitions();
+    CheckRayTableAddresses();
     CheckResourceDestruction();
     CheckScaleTransitions();
     CheckLiveBlur();
