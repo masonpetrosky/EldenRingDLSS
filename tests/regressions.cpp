@@ -107,6 +107,12 @@ void CheckResourceDestruction() {
   OnBarrier(nullptr, 1, &other, nullptr, &read);
   g_reset = false;
   g_rr_active = true;
+  // The same handle value from an auxiliary device must never invalidate the game's history.
+  auto* const auxiliary = reinterpret_cast<device*>(uintptr_t{1});
+  OnDestroyResource(auxiliary, destroyed);
+  Check(g_depth == destroyed.handle && g_rr_active && !g_reset && g_upload_buffers.size() == 2 &&
+            WatchedUsage(destroyed.handle) == read, "ignore resource events from unrelated devices");
+  Check(!GamePresent(nullptr, nullptr), "present without an active game device is never a game frame");
   // Native resource destruction can reenter the callback from a guarded pass.
   {
     std::lock_guard lock(g_resource_cache_mutex);

@@ -206,6 +206,8 @@ HRESULT STDMETHODCALLTYPE HookedCreateCommandQueue(ID3D12Device* self, const D3D
   // stays one above it, so it outlives the swap chain's creation, which wants it.
   void* base = nullptr;
   if (g_sl.native(proxy, &base) != sl::Result::eOk || base == nullptr) {
+    std::lock_guard lock(g_queues_mutex);
+    g_queues[static_cast<IUnknown*>(proxy)] = static_cast<IUnknown*>(proxy);
     *out = proxy;
     return hr;
   }
@@ -218,10 +220,12 @@ HRESULT STDMETHODCALLTYPE HookedCreateCommandQueue(ID3D12Device* self, const D3D
   return hr;
 }
 
+// DXGI's factory is shared. A different add-on or NVAPI can create a D3D11 window through
+// the same ReShade module. Only queues created for our game device should reach Streamline.
 IUnknown* QueueProxy(IUnknown* queue) {
   std::lock_guard lock(g_queues_mutex);
   const auto it = g_queues.find(queue);
-  return it != g_queues.end() ? it->second : queue;
+  return it != g_queues.end() ? it->second : nullptr;
 }
 
 // Streamline's factory proxy for `self`; it holds its own reference to `self`.
@@ -236,13 +240,15 @@ HRESULT STDMETHODCALLTYPE HookedCreateSwapChain(IDXGIFactory* self, IUnknown* de
   const auto original = reinterpret_cast<CreateSwapChainFn>(g_swapchain_patch.original);
   if (!Routed(_ReturnAddress()) || device == nullptr || desc == nullptr || out == nullptr)
     return original(self, device, desc, out);
+  IUnknown* const queue = QueueProxy(device);
+  if (queue == nullptr) return original(self, device, desc, out);
   IDXGIFactory* const proxy = FactoryProxy(self);
   if (proxy == nullptr) {
     Log(1, "Frame generation: Streamline could not wrap the DXGI factory; frame generation is off.");
     return original(self, device, desc, out);
   }
   ++t_inside;
-  const HRESULT hr = proxy->CreateSwapChain(QueueProxy(device), desc, out);
+  const HRESULT hr = proxy->CreateSwapChain(queue, desc, out);
   --t_inside;
   proxy->Release();
   if (FAILED(hr) || *out == nullptr) {
@@ -261,6 +267,8 @@ HRESULT STDMETHODCALLTYPE HookedCreateSwapChainForHwnd(IDXGIFactory2* self, IUnk
   const auto original = reinterpret_cast<CreateSwapChainForHwndFn>(g_hwnd_patch.original);
   if (!Routed(_ReturnAddress()) || device == nullptr || desc == nullptr || out == nullptr)
     return original(self, device, hwnd, desc, fullscreen, output, out);
+  IUnknown* const queue = QueueProxy(device);
+  if (queue == nullptr) return original(self, device, hwnd, desc, fullscreen, output, out);
   IDXGIFactory* const proxy = FactoryProxy(self);
   IDXGIFactory2* proxy2 = nullptr;
   if (proxy == nullptr || FAILED(proxy->QueryInterface(IID_PPV_ARGS(&proxy2)))) {
@@ -269,7 +277,7 @@ HRESULT STDMETHODCALLTYPE HookedCreateSwapChainForHwnd(IDXGIFactory2* self, IUnk
     return original(self, device, hwnd, desc, fullscreen, output, out);
   }
   ++t_inside;
-  const HRESULT hr = proxy2->CreateSwapChainForHwnd(QueueProxy(device), hwnd, desc, fullscreen, output, out);
+  const HRESULT hr = proxy2->CreateSwapChainForHwnd(queue, hwnd, desc, fullscreen, output, out);
   --t_inside;
   proxy2->Release();
   proxy->Release();

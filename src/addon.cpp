@@ -235,7 +235,9 @@ Config g_config;
 fs::path g_addon_dir;
 fs::path g_ini_path;
 
-device* g_device = nullptr;
+// ReShade also reports events from other APIs (for example NVAPI's small D3D11 device).
+// Only the game's D3D12 device owns our resources, command-list metadata and frame clock.
+std::atomic<device*> g_device{nullptr};
 erdlss::Dlss g_dlss;
 
 // NGX (DLSS) and NVAPI (Reflex) start on a thread of their own once the game's device exists (StartNvidia). ReShade
@@ -1048,12 +1050,12 @@ std::string WriteDumps(command_queue* queue) {
   size_t frames = 0, stencils = 0, masks = 0;
   for (const Readback& r : g_dumps) {
     void* mapped = nullptr;
-    if (g_device->map_buffer_region(r.buffer, 0, UINT64_MAX, map_access::read_only, &mapped)) {
+    if (g_device.load()->map_buffer_region(r.buffer, 0, UINT64_MAX, map_access::read_only, &mapped)) {
       std::ofstream out(dir / (r.name + ".bin"), std::ios::binary);
       for (uint32_t y = 0; y < r.height; ++y)
         out.write(static_cast<const char*>(mapped) + static_cast<size_t>(y) * r.row_pitch,
                   static_cast<std::streamsize>(r.width) * r.bytes_per_pixel);
-      g_device->unmap_buffer_region(r.buffer);
+      g_device.load()->unmap_buffer_region(r.buffer);
       std::ofstream(dir / (r.name + ".txt")) << r.width << " " << r.height << " " << static_cast<int>(r.fmt) << " "
                                              << (r.frame - g_dump_start) << " " << exposure
                                              << (r.note.empty() ? "" : " ") << r.note << "\n";
@@ -1061,7 +1063,7 @@ std::string WriteDumps(command_queue* queue) {
       stencils += r.bytes_per_pixel == 1 && r.fmt != format::r8_unorm;
       masks += r.fmt == format::r8_unorm;
     }
-    g_device->destroy_resource(r.buffer);
+    g_device.load()->destroy_resource(r.buffer);
   }
   g_dumps.clear();
   return "saved " + std::to_string(frames) + " frames (" + std::to_string(stencils) + " with stencil, " +
@@ -2191,9 +2193,10 @@ void FinishUpscale(command_list* cmd_list, CmdData& data) {
 }
 
 // Remembers the states the game leaves the watched textures in.
-void OnBarrier(command_list*, uint32_t count, const resource* resources, const resource_usage*,
+void OnBarrier(command_list* cmd_list, uint32_t count, const resource* resources, const resource_usage*,
                const resource_usage* new_states) {
   if (!g_track_resource_states.load(std::memory_order_relaxed)) return;
+  if (cmd_list && cmd_list->get_device() != g_device) return;
   for (uint32_t i = 0; i < count; ++i) {
     if (resources[i].handle == 0) continue;
     for (Watched& w : g_watched)
@@ -2344,8 +2347,8 @@ void StartFrameGeneration(ID3D12Device* device) {
 }
 
 void OnInitDevice(device* dev) {
-  if (dev->get_api() != device_api::d3d12 || g_device != nullptr) return;
-  g_device = dev;
+  device* expected = nullptr;
+  if (dev->get_api() != device_api::d3d12 || !g_device.compare_exchange_strong(expected, dev)) return;
   auto* const native = reinterpret_cast<ID3D12Device*>(dev->get_native());
   if (!erdlss::rt_pipeline::InstallHook(native))
     Log(reshade::log::level::warning, "Could not hook CreateStateObject; the shadow ray generation shaders are off.");
@@ -2428,7 +2431,8 @@ void OnDestroyDevice(device* dev) {
 
 // Material textures use anisotropic or wrapping samplers with a mip chain; post-processing, UI and shadow
 // lookups use clamped or comparison samplers, which keep the game's bias.
-bool OnCreateSampler(device*, sampler_desc& desc) {
+bool OnCreateSampler(device* dev, sampler_desc& desc) {
+  if (dev != g_device) return false;
   if (g_applied_mip_bias == 0.0f || desc.max_lod <= 0.0f) return false;
   const auto filter = static_cast<uint32_t>(desc.filter);
   if ((filter & 0x80) != 0) return false;  // comparison filter
@@ -2441,17 +2445,21 @@ bool OnCreateSampler(device*, sampler_desc& desc) {
   return true;
 }
 
-void OnInitCommandList(command_list* cmd_list) { cmd_list->create_private_data<CmdData>(); }
+void OnInitCommandList(command_list* cmd_list) {
+  if (cmd_list->get_device() == g_device) cmd_list->create_private_data<CmdData>();
+}
 
 void OnDestroyCommandList(command_list* cmd_list) { cmd_list->destroy_private_data<CmdData>(); }
 
 void OnResetCommandList(command_list* cmd_list) {
-  if (auto* data = cmd_list->get_private_data<CmdData>()) *data = CmdData();
+  auto* const data = cmd_list->get_private_data<CmdData>();
+  if (data == nullptr) return;
+  *data = CmdData();
   if (g_profiler.armed()) g_profiler.ListStart(reinterpret_cast<ID3D12GraphicsCommandList*>(cmd_list->get_native()));
 }
 
 void OnCloseCommandList(command_list* cmd_list) {
-  if (!g_profiler.armed()) return;
+  if (!g_profiler.armed() || cmd_list->get_device() != g_device) return;
   auto* const data = cmd_list->get_private_data<CmdData>();
   g_profiler.ListEnd(reinterpret_cast<ID3D12GraphicsCommandList*>(cmd_list->get_native()), g_frame.load(),
                      data != nullptr ? data->prof_draws : 0);
@@ -2771,7 +2779,7 @@ void AddPortPipeline(uint64_t pipeline, WindSource& source) {
                                reinterpret_cast<ID3D12RootSignature*>(source.layout.handle), desc))
     SetWindError(g_wind_port.status());
   if (!IsPrepass(source, variant)) return;
-  auto* const descriptors = g_device != nullptr ? g_device->get_private_data<erdlss::Descriptors>() : nullptr;
+  auto* const descriptors = g_device != nullptr ? g_device.load()->get_private_data<erdlss::Descriptors>() : nullptr;
   std::vector<erdlss::RootParam> layout;
   if (descriptors == nullptr || !ToRootParams(descriptors->Params(source.layout), &layout)) {
     SetWindError("unsupported root layout for the prepass of " + source.name);
@@ -2797,7 +2805,7 @@ void AddWindPipeline(uint64_t pipeline, WindSource& source) {
       (source.other_stages || source.topology != primitive_topology::triangle_list))
     return;
   if (ForwardWithoutDepth(source)) return;
-  auto* const descriptors = g_device != nullptr ? g_device->get_private_data<erdlss::Descriptors>() : nullptr;
+  auto* const descriptors = g_device != nullptr ? g_device.load()->get_private_data<erdlss::Descriptors>() : nullptr;
   std::vector<erdlss::WindMotion::RootParam> layout;
   if (descriptors == nullptr || !ToRootParams(descriptors->Params(source.layout), &layout)) {
     SetWindError("unsupported root layout for " + source.name);
@@ -2901,6 +2909,7 @@ void RememberWindPipeline(device* dev, pipeline_layout layout, uint32_t count, c
 
 void OnInitPipeline(device* dev, pipeline_layout layout, uint32_t count, const pipeline_subobject* subobjects,
                     pipeline p) {
+  if (dev != g_device) return;
   bool material = false;
   for (uint32_t i = 0; i < count; ++i) {
     if (subobjects[i].type != pipeline_subobject_type::vertex_shader) continue;
@@ -2937,7 +2946,8 @@ void OnInitPipeline(device* dev, pipeline_layout layout, uint32_t count, const p
   g_pipelines[p.handle] = pass;
 }
 
-void OnDestroyPipeline(device*, pipeline p) {
+void OnDestroyPipeline(device* dev, pipeline p) {
+  if (dev != g_device) return;
   {
     std::unique_lock lock(g_material_mutex);
     g_material_vs.erase(p.handle);
@@ -3070,7 +3080,7 @@ std::string WriteMaterialStats(int frames) {
                   stat.reads_time ? "yes" : "-", stat.reads_forces ? "yes" : "-", key.substr(6).c_str());
     out << line;
   }
-  auto* const descriptors = g_device != nullptr ? g_device->get_private_data<erdlss::Descriptors>() : nullptr;
+  auto* const descriptors = g_device != nullptr ? g_device.load()->get_private_data<erdlss::Descriptors>() : nullptr;
   std::vector<uint64_t> described;
   for (const auto& [key, stat] : g_stats) {
     if (key.rfind("gbuf", 0) != 0 || !stat.reads_time || descriptors == nullptr) continue;
@@ -3674,7 +3684,7 @@ void StartWind(effect_runtime* runtime) {
   if (g_config.wind_mode == 1) {
     const uint32_t width = g_render_width.load(), height = g_render_height.load();
     if (width == 0 || height == 0) return;  // the TAA size is not known yet; try again next frame
-    if (!g_wind_port.Init(reinterpret_cast<ID3D12Device*>(g_device->get_native()), width, height)) {
+    if (!g_wind_port.Init(reinterpret_cast<ID3D12Device*>(g_device.load()->get_native()), width, height)) {
       Log(reshade::log::level::error, "Wind motion vectors unavailable: " + g_wind_port.status());
       g_wind_port.Shutdown();
       g_wind_failed = true;
@@ -3694,7 +3704,7 @@ void StartWind(effect_runtime* runtime) {
     return;
   }
   const uint32_t capacity = static_cast<uint32_t>(g_config.wind_capacity) * 1000000u;
-  if (!g_wind.Init(reinterpret_cast<ID3D12Device*>(g_device->get_native()), capacity)) {
+  if (!g_wind.Init(reinterpret_cast<ID3D12Device*>(g_device.load()->get_native()), capacity)) {
     Log(reshade::log::level::error, "Wind motion vectors unavailable: " + g_wind.status());
     g_wind.Shutdown();
     g_wind_failed = true;
@@ -3719,7 +3729,7 @@ void StartTrees(effect_runtime* runtime) {
   std::lock_guard lock(g_wind_mutex);
   if (g_device == nullptr) return;
   const uint32_t capacity = static_cast<uint32_t>(g_config.wind_tree_capacity) * 1000000u;
-  if (!g_wind.Init(reinterpret_cast<ID3D12Device*>(g_device->get_native()), capacity)) {
+  if (!g_wind.Init(reinterpret_cast<ID3D12Device*>(g_device.load()->get_native()), capacity)) {
     Log(reshade::log::level::error, "Tree motion vectors unavailable: " + g_wind.status());
     g_wind.Shutdown();
     g_trees_failed = true;
@@ -3744,7 +3754,7 @@ void StartTrees(effect_runtime* runtime) {
 void StartSkin() {
   std::lock_guard lock(g_wind_mutex);
   if (g_device == nullptr) return;
-  if (!g_skin.Init(reinterpret_cast<ID3D12Device*>(g_device->get_native()))) {
+  if (!g_skin.Init(reinterpret_cast<ID3D12Device*>(g_device.load()->get_native()))) {
     Log(reshade::log::level::error, "NPC motion vectors unavailable: " + g_skin.status());
     g_skin_failed = true;
     return;
@@ -3949,6 +3959,7 @@ void NoteSurpriseLocked(const CmdData& data, bool after);
 // Command lists in GPU order: every list submitted after the one holding the TAA, until the UI composite, is
 // post-processing.
 void OnExecuteCommandList(command_queue* queue, command_list* cmd_list) {
+  if (queue->get_device() != g_device) return;
   if (g_fg.loaded())
     g_fg.OnSubmit();
   else
@@ -4946,7 +4957,8 @@ struct UploadBuffer {
 std::mutex g_upload_mutex;
 std::vector<UploadBuffer> g_upload_buffers;
 
-void OnInitResource(device*, const resource_desc& desc, const subresource_data*, resource_usage, resource res) {
+void OnInitResource(device* dev, const resource_desc& desc, const subresource_data*, resource_usage, resource res) {
+  if (dev != g_device) return;
   if (desc.type != resource_type::buffer || desc.heap != memory_heap::upload || desc.buffer.size < (64u << 10))
     return;
   auto* const native = reinterpret_cast<ID3D12Resource*>(res.handle);
@@ -4955,7 +4967,8 @@ void OnInitResource(device*, const resource_desc& desc, const subresource_data*,
   g_upload_buffers.push_back({native->GetGPUVirtualAddress(), desc.buffer.size, res});
 }
 
-void OnDestroyResource(device*, resource res) {
+void OnDestroyResource(device* dev, resource res) {
+  if (dev != g_device) return;
   {
     std::lock_guard lock(g_upload_mutex);
     std::erase_if(g_upload_buffers, [res](const UploadBuffer& b) { return b.buffer == res; });
@@ -5126,14 +5139,14 @@ bool OnBuildAccelerationStructure(command_list* cmd_list, acceleration_structure
                                   acceleration_structure_build_flags, uint32_t input_count,
                                   const acceleration_structure_build_input* inputs, resource, uint64_t, resource_view,
                                   resource_view dest, acceleration_structure_build_mode mode) {
-  if (auto* const data = cmd_list->get_private_data<CmdData>()) ProfileWork(cmd_list, *data, 4);
+  auto* const data = cmd_list->get_private_data<CmdData>();
+  if (data == nullptr) return false;
+  ProfileWork(cmd_list, *data, 4);
   if (type == acceleration_structure_type::top_level) {
     ++g_rt_tlas;
     if (input_count == 1 && inputs != nullptr) UpdateBlasDistances(cmd_list->get_device(), inputs[0]);
     return false;
   }
-  auto* const data = cmd_list->get_private_data<CmdData>();
-  if (data == nullptr) return false;
   const uint32_t group = data->rt_group++;
   const bool keep = data->rt_group_keep;
   const bool animated = data->rt_group_animated, anim_skipped = data->rt_group_anim_skipped;
@@ -5522,7 +5535,9 @@ bool OnDispatchRays(command_list* cmd_list, resource raygen, uint64_t raygen_off
                     uint64_t hit_offset, uint64_t hit_size, uint64_t hit_stride, resource callable,
                     uint64_t callable_offset, uint64_t callable_size, uint64_t callable_stride, uint32_t width,
                     uint32_t height, uint32_t depth) {
-  if (auto* const data = cmd_list->get_private_data<CmdData>()) ProfileWork(cmd_list, *data, 3);
+  auto* const data = cmd_list->get_private_data<CmdData>();
+  if (data == nullptr) return false;
+  ProfileWork(cmd_list, *data, 3);
   ++g_rt_rays;
   g_last_rays_frame = g_frame.load();
   EditRayGenSamples(cmd_list->get_device(), raygen, raygen_offset, raygen_size);
@@ -5633,7 +5648,7 @@ void ApplyRenderScale() {
 void CheckDeviceRemoved() {
   static std::atomic<bool> reported{false};
   if (!g_config.dred || g_device == nullptr || reported.load()) return;
-  const std::string report = erdlss::DredReport(reinterpret_cast<ID3D12Device*>(g_device->get_native()));
+  const std::string report = erdlss::DredReport(reinterpret_cast<ID3D12Device*>(g_device.load()->get_native()));
   if (report.empty() || reported.exchange(true)) return;
   Log(reshade::log::level::error, "DRED report:\n" + report);
   const fs::path dir = g_addon_dir / L"shots";
@@ -5642,7 +5657,13 @@ void CheckDeviceRemoved() {
   std::ofstream(dir / L"dred.txt", std::ios::app) << "== frame " << g_frame.load() << "\n" << report;
 }
 
+bool GamePresent(command_queue* queue, swapchain* sc) {
+  device* const dev = g_device.load();
+  return dev && queue && queue->get_device() == dev && sc && sc->get_device() == dev;
+}
+
 void OnPresent(command_queue* queue, swapchain* sc, const rect*, const rect*, uint32_t, const rect*) {
+  if (!GamePresent(queue, sc)) return;
   const uint64_t frame = ++g_frame;
   if (g_profiler.armed()) {
     UINT64 ticks = 0;
@@ -5697,7 +5718,7 @@ void OnPresent(command_queue* queue, swapchain* sc, const rect*, const rect*, ui
     std::lock_guard lock(g_dlss_mutex);
     for (auto it = g_retired.begin(); it != g_retired.end();) {
       if (frame > it->frame + 8) {
-        g_device->destroy_resource(it->res);
+        g_device.load()->destroy_resource(it->res);
         it = g_retired.erase(it);
       } else {
         ++it;
@@ -5754,6 +5775,7 @@ std::string DescribeEngineResolution() {
 }
 
 void OnReshadePresent(effect_runtime* runtime) {
+  if (runtime->get_device() != g_device) return;
   if (g_drs_probe.running()) {
     erdlss::DrsObservation obs;
     {
@@ -5907,7 +5929,7 @@ void OnReshadePresent(effect_runtime* runtime) {
   }
   if (command == "gpuprofile") {  // "gpuprofile <frames> <name>"
     if (!g_profiler.ready() &&
-        (g_device == nullptr || !g_profiler.Init(reinterpret_cast<ID3D12Device*>(g_device->get_native())))) {
+        (g_device == nullptr || !g_profiler.Init(reinterpret_cast<ID3D12Device*>(g_device.load()->get_native())))) {
       FinishRemote(command + " " + arg, "could not create the timestamp heap");
       return;
     }
@@ -5919,7 +5941,7 @@ void OnReshadePresent(effect_runtime* runtime) {
   }
   if (command == "treedump") {
     if (!g_tree_dump.ready() &&
-        (g_device == nullptr || !g_tree_dump.Init(reinterpret_cast<ID3D12Device*>(g_device->get_native())))) {
+        (g_device == nullptr || !g_tree_dump.Init(reinterpret_cast<ID3D12Device*>(g_device.load()->get_native())))) {
       FinishRemote(command + " " + arg, "could not create the tree dump pipeline");
       return;
     }
@@ -6399,7 +6421,8 @@ void FrameGenerationOverlay() {
                                                  : ("unavailable: " + g_fg.status()).c_str());
 }
 
-void OnOverlay(effect_runtime*) {
+void OnOverlay(effect_runtime* runtime) {
+  if (runtime->get_device() != g_device) return;
   bool enabled = g_config.enabled;
   if (ImGui::Checkbox("Use DLSS instead of the game's TAA", &enabled)) {
     SetDlssEnabled(enabled);
@@ -6660,25 +6683,27 @@ BOOL APIENTRY DllMain(HMODULE module, DWORD reason, LPVOID) {
       reshade::register_event<reshade::addon_event::present>(OnPresent);
       // After every other present callback, right before the swap chain presents, and right after it.
       reshade::register_event<reshade::addon_event::present>(
-          [](command_queue*, swapchain*, const rect*, const rect*, uint32_t, const rect*) {
+          [](command_queue* queue, swapchain* sc, const rect*, const rect*, uint32_t, const rect*) {
+            if (!GamePresent(queue, sc)) return;
             if (g_fg.loaded())
               g_fg.BeforePresent();
             else
               g_reflex.BeforePresent();
           });
-      reshade::register_event<reshade::addon_event::finish_present>([](command_queue*, swapchain*) {
+      reshade::register_event<reshade::addon_event::finish_present>([](command_queue* queue, swapchain* sc) {
+        if (!GamePresent(queue, sc)) return;
         if (g_fg.loaded())
           g_fg.AfterPresent();
         else
           g_reflex.AfterPresent();
       });
       // Frame generation pauses around fullscreen changes and resizes.
-      reshade::register_event<reshade::addon_event::set_fullscreen_state>([](swapchain*, bool, void*) {
-        g_fg.HoldOff();
+      reshade::register_event<reshade::addon_event::set_fullscreen_state>([](swapchain* sc, bool, void*) {
+        if (sc->get_device() == g_device) g_fg.HoldOff();
         return false;
       });
-      reshade::register_event<reshade::addon_event::destroy_swapchain>([](swapchain*, bool resize) {
-        if (resize) g_fg.HoldOff();
+      reshade::register_event<reshade::addon_event::destroy_swapchain>([](swapchain* sc, bool resize) {
+        if (resize && sc->get_device() == g_device) g_fg.HoldOff();
       });
       reshade::register_event<reshade::addon_event::reshade_present>(OnReshadePresent);
       reshade::register_overlay(nullptr, OnOverlay);
