@@ -131,6 +131,16 @@ void CheckResourceDestruction() {
 }
 
 void CheckScaleTransitions() {
+  using erdlss::EffectiveFgMode;
+  using erdlss::NeedsFgReset;
+  Check(EffectiveFgMode(-1, false, 5) == 0 && EffectiveFgMode(-1, true, 5) == -1,
+        "an unsupported dynamic mode must never turn into fixed 6x");
+  Check(EffectiveFgMode(0, true, 5) == 0 && EffectiveFgMode(6, false, 1) == 2 &&
+            EffectiveFgMode(3, true, 5) == 3 && EffectiveFgMode(2, false, 0) == 0,
+        "respect fixed multipliers, off and GPU limits");
+  Check(NeedsFgReset(1, 0, 100, 100) && NeedsFgReset(4, 2, 100, 100) && NeedsFgReset(2, 1, 80, 100) &&
+            NeedsFgReset(2, 1, 100, 0) && !NeedsFgReset(2, 1, 100, 100),
+        "reset FG history on startup, gaps, scale changes or a requested reset only");
   Check(!CanStartFg(0, true, true) && !CanStartFg(0, false, true), "opt-in alone must never load Streamline");
   Check(!CanStartFg(2, true, false) && CanStartFg(2, true, true) && CanStartFg(2, false, false),
         "only Wine requires the additional explicit opt-in for frame generation");

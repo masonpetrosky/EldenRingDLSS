@@ -41,6 +41,18 @@ struct FgSceneInputs {
   FgCamera camera;
 };
 
+// A fixed multiplier may be capped by the GPU. A request for Dynamic must never silently
+// turn into the largest fixed multiplier when the driver does not support it.
+constexpr int EffectiveFgMode(int requested, bool dynamic_supported, uint32_t max_generated) {
+  if (requested < 0) return dynamic_supported ? -1 : 0;
+  if (requested < 2 || max_generated == 0) return 0;
+  return static_cast<uint32_t>(requested - 1) <= max_generated ? requested : static_cast<int>(max_generated) + 1;
+}
+
+constexpr bool NeedsFgReset(uint32_t frame, uint32_t last, uint64_t extent, uint64_t previous_extent) {
+  return last == 0 || last + 1 != frame || extent != previous_extent;
+}
+
 class FrameGeneration {
  public:
   using LogFn = void (*)(int level, const char* text);  // level: 1 error, 2 warning, 3 info
@@ -61,7 +73,10 @@ class FrameGeneration {
 
   // 0 off, 2 to 6 the frame multiplier (2: one generated frame per rendered frame), -1 dynamic (as many as the
   // display's refresh rate takes). Off keeps Streamline's swap chain.
-  void SetMode(int mode) { mode_ = mode; }
+  void SetMode(int mode) {
+    if (mode_.exchange(mode) != mode) ResetHistory();
+  }
+  void ResetHistory() { scene_extent_ = 0; }
   int mode() const { return mode_.load(); }
   int max_multiplier() const { return static_cast<int>(max_generated_.load()) + 1; }
   bool dynamic_supported() const { return dynamic_supported_.load(); }
@@ -85,11 +100,16 @@ class FrameGeneration {
   void BeforePresent();
   void AfterPresent();
   void OnSubmit();
-  // A fullscreen change or resize is coming: frame generation stays off for a moment.
-  void HoldOff() { hold_until_ = frame_.load() + kHoldFrames; }
+  // Disable interpolation before DXGI changes display mode, even if no more presents arrive.
+  void HoldOff();
 
  private:
   static constexpr uint32_t kHoldFrames = 30;
+  void ApplyMode(int effective);  // under options_mutex_
+  bool WantsInputs() const {
+    return frame_.load() >= hold_until_.load() &&
+           EffectiveFgMode(mode_.load(), dynamic_supported_.load(), max_generated_.load()) != 0;
+  }
   bool CreateUiTargets(DXGI_FORMAT format, uint32_t width, uint32_t height, const D3D12_RESOURCE_DESC& ui_desc);
   void ReleaseUiTargets();
   void Marker(uint32_t marker, uint32_t frame);
@@ -102,15 +122,17 @@ class FrameGeneration {
   std::atomic<bool> reflex_{false};
   std::atomic<uint32_t> frame_{1};          // Streamline's frame index: advances after every present
   std::atomic<uint32_t> scene_frame_{0};    // the frame whose camera and depth were tagged
+  std::atomic<uint64_t> scene_extent_{0};   // zero forces a history reset at the next scene
   std::atomic<uint32_t> ui_frame_{0};       // the frame whose UI images were tagged
   std::atomic<uint32_t> hold_until_{0};
   std::atomic<bool> submit_marked_{false};
   std::atomic<uint32_t> max_generated_{1};  // DLSS-G's numFramesToGenerateMax
   std::atomic<bool> dynamic_supported_{false};
 
+  std::mutex options_mutex_;  // serialize display changes with options at present
+  std::atomic<int> applied_mode_{-2};  // last options sent (-2: none yet)
   // Present thread only.
-  int applied_mode_ = -2;  // last options sent (-2: none yet)
-  uint32_t applied_generated_ = 0;
+  bool dynamic_warning_ = false;
   int applied_reflex_ = -1;
   uint32_t last_state_frame_ = 0;
   uint32_t window_frames_ = 0, window_scene_ = 0, window_ui_ = 0;  // presents since the last state, with each input

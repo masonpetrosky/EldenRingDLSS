@@ -640,6 +640,7 @@ void SetDlssEnabled(bool enabled) {
   g_rr_active = false;
   g_config.enabled = enabled;
   g_reset = true;
+  g_fg.ResetHistory();
 }
 
 void SetRayReconstruction(bool enabled) {
@@ -1297,7 +1298,7 @@ void CheckJitter(float scene_x, float scene_y, float* out_x, float* out_y) {
 // Upscaling: replaces the TAA draw by a copy of its input into its target (the next frame's history, and whatever
 // else reads it, gets the current image) and records the DLSS inputs for FinishUpscale. Under g_dlss_mutex.
 bool PassThroughTaa(command_list* cmd_list, CmdData& data, resource color, resource target, resource motion,
-                    const SceneParams& scene, uint32_t width, uint32_t height, uint32_t in_width, uint32_t in_height) {
+                    float jitter_x, float jitter_y, uint32_t width, uint32_t height, uint32_t in_width, uint32_t in_height) {
   device* const dev = cmd_list->get_device();
   // The depth copy the post-processing samples; the depth buffer itself is bound again while the UI is drawn.
   const resource depth = data.depth_copy != 0 ? data.depth_copy : resource{g_depth_copy.load()};
@@ -1315,8 +1316,8 @@ bool PassThroughTaa(command_list* cmd_list, CmdData& data, resource color, resou
   g_upscale.motion = motion;
   g_upscale.width = in_width;
   g_upscale.height = in_height;
-  g_upscale.jitter_x = (g_config.flip_jitter_x ? -1.0f : 1.0f) * scene.jitter_ndc_x * 0.5f * in_width;
-  g_upscale.jitter_y = (g_config.flip_jitter_y ? -1.0f : 1.0f) * -scene.jitter_ndc_y * 0.5f * in_height;
+  g_upscale.jitter_x = jitter_x;
+  g_upscale.jitter_y = jitter_y;
   g_upscale.mv_scale =
       (g_config.flip_motion ? 1.0f : -1.0f) * static_cast<float>(g_mv_full_basis ? height : in_height);
   g_upscale.reset = g_reset.exchange(false);
@@ -1866,7 +1867,7 @@ void CorrectPostPassImpl(command_list* cmd_list, CmdData& data, bool compute, Dr
 // DLSS Frame Generation's inputs at the TAA: the frame's camera, depth and motion vectors (the same as DLSS's), in
 // the states the game left them in; skipped until those are known.
 void TagFrameGeneration(command_list* cmd_list, resource depth, resource motion, const SceneParams& scene,
-                        uint32_t height, uint32_t in_width, uint32_t in_height) {
+                        uint32_t height, uint32_t in_width, uint32_t in_height, float jitter_x, float jitter_y) {
   Watch(depth.handle);
   Watch(motion.handle);
   const resource_usage depth_usage = WatchedUsage(depth.handle), motion_usage = WatchedUsage(motion.handle);
@@ -1884,8 +1885,8 @@ void TagFrameGeneration(command_list* cmd_list, resource depth, resource motion,
       (g_config.flip_motion ? 1.0f : -1.0f) * static_cast<float>(g_mv_full_basis ? height : in_height);
   in.mv_scale[0] = mv_scale / static_cast<float>(in_width);
   in.mv_scale[1] = mv_scale / static_cast<float>(in_height);
-  in.jitter[0] = (g_config.flip_jitter_x ? -1.0f : 1.0f) * scene.jitter_ndc_x * 0.5f * in_width;
-  in.jitter[1] = (g_config.flip_jitter_y ? -1.0f : 1.0f) * -scene.jitter_ndc_y * 0.5f * in_height;
+  in.jitter[0] = jitter_x;
+  in.jitter[1] = jitter_y;
   in.camera = scene.fg;
   g_fg.TagScene(in);
 }
@@ -1958,14 +1959,21 @@ bool ReplaceTaa(command_list* cmd_list, CmdData& data, const float screen[2]) {
                   valid ? "" : " - inputs incomplete, keeping the game's TAA");
     SetInfo(text);
   }
-  if (valid && scene_ok && g_fg.attached())
-    TagFrameGeneration(cmd_list, depth, motion, scene, height, in_width, in_height);
-  if (!g_config.enabled || !valid || !scene_ok || !g_nvidia_ready) return false;
+  if (!valid || !scene_ok || (!g_config.enabled && !g_fg.attached())) return false;
+  // A parallel scene list can be a frame behind. Use the same corrected projection offset
+  // in render pixels for both Streamline and NGX, including while toggling DLSS.
+  const float scene_x = scene.jitter_ndc_x * 0.5f * in_width;
+  const float scene_y = -scene.jitter_ndc_y * 0.5f * in_height;
+  float jitter_x = g_config.flip_jitter_x ? -scene_x : scene_x;
+  float jitter_y = g_config.flip_jitter_y ? -scene_y : scene_y;
+  CheckJitter(scene_x, scene_y, &jitter_x, &jitter_y);
+  if (g_fg.attached()) TagFrameGeneration(cmd_list, depth, motion, scene, height, in_width, in_height, jitter_x, jitter_y);
+  if (!g_config.enabled || !g_nvidia_ready) return false;
 
   std::lock_guard lock(g_dlss_mutex);
   if (!g_dlss.available()) return false;
   if (g_config.render_scale < 1.0f && g_upscale_at_composite)
-    return PassThroughTaa(cmd_list, data, color, target, motion, scene, width, height, in_width, in_height);
+    return PassThroughTaa(cmd_list, data, color, target, motion, jitter_x, jitter_y, width, height, in_width, in_height);
   auto* const native = reinterpret_cast<ID3D12GraphicsCommandList*>(cmd_list->get_native());
   if (!EnsureOutput(dev, width, height, td.texture.format)) return false;
   const bool game_exposure = g_config.game_exposure && EnsureExposure(dev);
@@ -2047,11 +2055,8 @@ bool ReplaceTaa(command_list* cmd_list, CmdData& data, const float screen[2]) {
   in.bias_mask = masked ? reinterpret_cast<ID3D12Resource*>(g_mask.handle) : nullptr;
   in.width = in_width;
   in.height = in_height;
-  // Projection offset in render pixels with x right and y down (the viewport maps NDC onto the render size).
-  in.jitter_x = (g_config.flip_jitter_x ? -1.0f : 1.0f) * scene.jitter_ndc_x * 0.5f * in_width;
-  in.jitter_y = (g_config.flip_jitter_y ? -1.0f : 1.0f) * -scene.jitter_ndc_y * 0.5f * in_height;
-  CheckJitter(scene.jitter_ndc_x * 0.5f * in_width, -scene.jitter_ndc_y * 0.5f * in_height, &in.jitter_x,
-              &in.jitter_y);
+  in.jitter_x = jitter_x;
+  in.jitter_y = jitter_y;
   // The game stores (current - previous) UV with x scaled by the aspect ratio, i.e. both axes in screen
   // heights; DLSS wants previous - current in render pixels.
   const float mv_scale =
@@ -5729,6 +5734,7 @@ void OnPresent(command_queue* queue, swapchain* sc, const rect*, const rect*, ui
 
   if (g_recreate.exchange(false) && g_nvidia_ready) {
     g_rr_active = false;
+    g_fg.ResetHistory();
     queue->wait_idle();
     std::lock_guard lock(g_dlss_mutex);
     g_dlss.ReleaseFeature();
@@ -6449,7 +6455,9 @@ void FrameGenerationOverlay() {
                         "depth, motion and the frame without the UI. RTX 40 or 50 series; more than 2x needs an RTX 50. "
                         "Needs hardware-accelerated GPU scheduling (Windows graphics settings), and turns Reflex on. "
                         "Loads when the game starts: switching it on from off takes effect at the next start.");
-  if (loaded)
+  if (loaded && g_config.frame_generation < 0 && !dynamic)
+    ImGui::TextUnformatted("  Dynamic MFG unavailable. Generation is off. Select a fixed multiplier to try it.");
+  else if (loaded)
     ImGui::Text("  %s", g_fg.status().c_str());
   else if (g_config.frame_generation != 0 && !g_config.allow_proton_fg && IsWine())
     ImGui::TextUnformatted("  Wine/Proton testing requires AllowProtonFG=1 in the ini and a restart.");

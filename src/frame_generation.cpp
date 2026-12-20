@@ -679,7 +679,7 @@ void FrameGeneration::Marker(uint32_t marker, uint32_t frame) {
 }
 
 void FrameGeneration::TagScene(const FgSceneInputs& in) {
-  if (!g_attached.load() || mode_.load() == 0 || in.cmd == nullptr || in.depth == nullptr || in.motion == nullptr ||
+  if (!g_attached.load() || !WantsInputs() || in.cmd == nullptr || in.depth == nullptr || in.motion == nullptr ||
       in.width == 0 || in.height == 0)
     return;
   const uint32_t frame = frame_.load();
@@ -687,7 +687,9 @@ void FrameGeneration::TagScene(const FgSceneInputs& in) {
   if (last == frame) return;  // the constants must not change within a frame
   sl::Constants c;
   std::string error;
-  if (!MakeConstants(in, last + 1 != frame, &c, &error)) {
+  const uint64_t size_key = (uint64_t{in.width} << 32) | in.height;
+  const bool reset = NeedsFgReset(frame, last, size_key, scene_extent_.exchange(size_key));
+  if (!MakeConstants(in, reset, &c, &error)) {
     static std::atomic<bool> logged{false};
     if (!logged.exchange(true)) Log(2, "Frame generation: " + error + "; no generated frames.");
     return;
@@ -793,7 +795,7 @@ void FrameGeneration::ReleaseUiTargets() {
 bool FrameGeneration::BeginUi(ID3D12GraphicsCommandList* cmd, ID3D12Resource* ui, D3D12_RESOURCE_STATES ui_state,
                               DXGI_FORMAT format, uint32_t width, uint32_t height,
                               D3D12_CPU_DESCRIPTOR_HANDLE* hudless) {
-  if (!g_attached.load() || mode_.load() == 0 || cmd == nullptr || ui == nullptr || hudless == nullptr) return false;
+  if (!g_attached.load() || !WantsInputs() || cmd == nullptr || ui == nullptr || hudless == nullptr) return false;
   std::lock_guard lock(ui_mutex_);
   // One capture per frame (the first composite), and none while another command list is between BeginUi and EndUi.
   if (ui_failed_ || ui_busy_ || ui_frame_.load() == frame_.load()) return false;
@@ -884,6 +886,32 @@ void FrameGeneration::EndUi(ID3D12GraphicsCommandList* cmd, ID3D12Resource* ui, 
   }
 }
 
+void FrameGeneration::ApplyMode(int effective) {
+  if (effective == applied_mode_.load()) return;
+  sl::DLSSGOptions options;
+  options.mode = effective == 0 ? sl::DLSSGMode::eOff : effective < 0 ? sl::DLSSGMode::eDynamic : sl::DLSSGMode::eOn;
+  options.numFramesToGenerate = effective > 0 ? static_cast<uint32_t>(effective - 1) : 1;
+  options.flags = sl::DLSSGFlags::eRetainResourcesWhenOff;
+  options.enableUserInterfaceRecomposition = sl::Boolean::eTrue;
+  const sl::Result r = g_sl.dlssg_options(kViewport, options);
+  if (r == sl::Result::eOk) {
+    applied_mode_ = effective;
+  } else {
+    static std::atomic<bool> logged{false};
+    if (!logged.exchange(true)) Log(2, "Frame generation: DLSS-G refused its options (" + ResultText(r) + ").");
+  }
+}
+
+void FrameGeneration::HoldOff() {
+  if (!loaded_.load() || !g_attached.load()) return;
+  // Streamline's DXGI guidance requires eOff before the resize. Waiting for the next Present
+  // is too late when DXGI is already waiting on the interpolation thread.
+  std::lock_guard lock(options_mutex_);
+  hold_until_ = frame_.load() + kHoldFrames;
+  ResetHistory();
+  ApplyMode(0);
+}
+
 void FrameGeneration::BeforePresent() {
   if (!loaded_.load()) return;
   const uint32_t frame = frame_.load();
@@ -897,9 +925,9 @@ void FrameGeneration::BeforePresent() {
   }
   if (g_attached.load()) {
     if (!caps_known_) {  // the GPU's maximum multiplier, before the first options
-      caps_known_ = true;
       sl::DLSSGState state;
       if (g_sl.dlssg_state(kViewport, state, nullptr) == sl::Result::eOk) {
+        caps_known_ = true;
         max_generated_ = std::max(1u, state.numFramesToGenerateMax);
         dynamic_supported_ = state.bIsDynamicMFGSupported == sl::Boolean::eTrue;
       }
@@ -915,26 +943,16 @@ void FrameGeneration::BeforePresent() {
       inputs_logged_ = true;
       Log(3, "Frame generation: first frame with all inputs (frame " + std::to_string(frame) + ").");
     }
-    const bool on = mode != 0 && inputs && frame >= hold_until_.load();
-    const uint32_t max = std::max(1u, max_generated_.load());
-    const bool dynamic = mode < 0 && dynamic_supported_.load();
-    const uint32_t generated = mode < 0 ? max : std::clamp(static_cast<uint32_t>(std::max(mode, 2) - 1), 1u, max);
-    const int effective = on ? (dynamic ? -1 : static_cast<int>(generated) + 1) : 0;
-    if (effective != applied_mode_) {
-      sl::DLSSGOptions options;
-      options.mode = !on ? sl::DLSSGMode::eOff : dynamic ? sl::DLSSGMode::eDynamic : sl::DLSSGMode::eOn;
-      options.numFramesToGenerate = generated;
-      options.flags = sl::DLSSGFlags::eRetainResourcesWhenOff;
-      // The scene and the UI are interpolated separately (the UI from the HUD-less image and the UI's alpha).
-      options.enableUserInterfaceRecomposition = sl::Boolean::eTrue;
-      const sl::Result r = g_sl.dlssg_options(kViewport, options);
-      if (r == sl::Result::eOk) {
-        applied_mode_ = effective;
-      } else {
-        static std::atomic<bool> logged{false};
-        if (!logged.exchange(true)) Log(2, "Frame generation: DLSS-G refused its options (" + ResultText(r) + ").");
-      }
+    const int requested = EffectiveFgMode(mode, dynamic_supported_.load(), max_generated_.load());
+    if (mode < 0 && requested == 0) {
+      if (!dynamic_warning_ && caps_known_)
+        Log(2, "Frame generation: Dynamic MFG is unavailable. Generation stays off. Select a fixed multiplier to try it.");
+      dynamic_warning_ = caps_known_;
+    } else {
+      dynamic_warning_ = false;
     }
+    std::lock_guard lock(options_mutex_);
+    ApplyMode(inputs && frame >= hold_until_.load() ? requested : 0);
   }
   Marker(static_cast<uint32_t>(sl::PCLMarker::eRenderSubmitEnd), frame);
   Marker(static_cast<uint32_t>(sl::PCLMarker::ePresentStart), frame);

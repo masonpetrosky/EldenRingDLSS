@@ -290,6 +290,7 @@ int main(int argc, char** argv) {
     }
     // Off from frame 300 to 399: the switch back on must work too.
     fg.SetMode(frame >= 300 && frame < 400 ? 0 : multiplier);
+    if (frame == 180) fg.HoldOff();  // the same synchronous eOff as a display mode change
     const auto frame_start = std::chrono::steady_clock::now();
     const UINT index = sc->GetCurrentBackBufferIndex();
     if (fence->GetCompletedValue() < fence_values[index]) {
@@ -389,7 +390,7 @@ int main(int argc, char** argv) {
     fence_values[index] = next_value;
     Check(queue->Signal(fence, next_value++), "Signal");
 
-    if (frame == 299 || frame == 399 || frame == frames - 1)
+    if (frame == 179 || frame == 209 || frame == 299 || frame == 399 || frame == frames - 1)
       std::printf("frame %d: %s\n", frame, fg.status().c_str());
     // About 60 rendered frames per second.
     std::this_thread::sleep_until(frame_start + std::chrono::microseconds(16667));
