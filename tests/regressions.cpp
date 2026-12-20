@@ -624,6 +624,9 @@ void CheckTreeWind() {
   uint32_t mismatches = 0;
   for (uint32_t frame = 0; frame < kFrames; ++frame) {
     std::vector<uint32_t> order(kTrees);  // the trees of draw d are order[d * kPerDraw ...]
+    // Exercise the fade in both batched and inline dispatches, then return to unlimited.
+    const bool limited = frame >= 2 && frame <= 5;
+    const float camera[3] = {frame < 4 ? 7.0f : 28.0f, 0.5f, 0.0f};
     std::iota(order.begin(), order.end(), 0u);
     std::shuffle(order.begin(), order.end(), random);
     std::vector<std::vector<uint32_t>> place(kDraws, std::vector<uint32_t>(kPerDraw));  // instance -> window index
@@ -651,6 +654,10 @@ void CheckTreeWind() {
       Check(wind.PrepareTreeJob(va, kWindBytes, va + kInstancesAt, kInstanceBytes, va + kIdxAt, va + kIndexAt,
                                 kIndexEntries * 4, kPerDraw, kModel, &jobs[d]),
             "plan a tree job");
+      // The 256-byte index window has room for a synthetic SC_CameraPos at byte 48.
+      std::memcpy(base + kIdxAt + 48, camera, sizeof(camera));
+      jobs[d].scene = va + kIdxAt;
+      jobs[d].distance = limited ? 28 : 0;
     }
 
     const bool inline_patches = frame % 3 == 2;
@@ -691,14 +698,18 @@ void CheckTreeWind() {
         const uint32_t tree = order[d * kPerDraw + k];
         const float* const entry =
             static_cast<const float*>(data) + (static_cast<size_t>(d) * kWindBytes + place[d][k] * kEntry) / 4;
-        for (uint32_t v = 0; v < 17 * 4; ++v)
-          if (entry[v] != wind_value(frame > 0 ? frame - 1 : 0, tree, v)) {
-            std::fprintf(stderr, "frame %u (%s): tree %u has %.0f where %.0f belongs (frame * 100000 + tree * 1000)\n",
-                         frame, inline_patches ? "inline" : "batched", tree, entry[v],
-                         wind_value(frame > 0 ? frame - 1 : 0, tree, v));
+        const float dist = std::hypot((tree % 6) * 7.0f - camera[0], (tree / 6) * 7.0f);
+        const float t = limited ? std::clamp((dist - 21.0f) / 7.0f, 0.0f, 1.0f) : 0.0f;
+        for (uint32_t v = 0; v < 17 * 4; ++v) {
+          const float expected = wind_value(frame > 0 ? frame - 1 : 0, tree, v) + 100000.0f * t * t * (3 - 2 * t);
+          const float tolerance = t > 0 && t < 1 ? 0.25f : 0.0f;
+          if (!std::isfinite(entry[v]) || std::fabs(entry[v] - expected) > tolerance) {
+            std::fprintf(stderr, "frame %u (%s): tree %u has %.3f where %.3f belongs (frame * 100000 + tree * 1000)\n",
+                         frame, inline_patches ? "inline" : "batched", tree, entry[v], expected);
             ++mismatches;
             break;
           }
+        }
       }
     readback->Unmap(0, &none);
 

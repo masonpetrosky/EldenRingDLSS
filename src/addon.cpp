@@ -203,6 +203,7 @@ struct Config {
   // Ported path: SpeedTree trees and shrubs through the stream-output path, with last frame's tree wind rebuilt on the
   // GPU (tree_wind.hlsl); WindTreeCapacity is its millions of streamed vertices per frame.
   bool wind_trees = false;
+  std::atomic<int> wind_tree_distance{0};  // metres from the camera, 0 = unlimited
   // DLSS Ray Reconstruction instead of super resolution (docs/raytracing.md): it denoises the game's ray traced
   // shadows and AO itself (the game's denoiser passes its input through while RR runs) and upscales.
   std::atomic<bool> ray_reconstruction{false};
@@ -694,6 +695,7 @@ void LoadConfig() {
   g_config.wind_mode = ReadInt(L"WindMode", 1) == 0 ? 0 : 1;
   g_config.wind_prepass = ReadInt(L"WindPrepass", 0) != 0;
   g_config.wind_trees = ReadInt(L"WindTrees", 1) != 0;
+  g_config.wind_tree_distance = std::clamp(ReadInt(L"WindTreeDistance", 0), 0, 500);
   g_config.npc_motion = ReadInt(L"NpcMotion", 0) != 0;
   g_config.object_blur = ReadInt(L"ObjectBlur", 0) != 0;
   g_config.reflex = ReadInt(L"Reflex", 0) != 0;
@@ -728,6 +730,7 @@ void SaveConfig() {
   WriteInt(L"WindMode", g_config.wind_mode);
   WriteInt(L"WindPrepass", g_config.wind_prepass);
   WriteInt(L"WindTrees", g_config.wind_trees);
+  WriteInt(L"WindTreeDistance", g_config.wind_tree_distance);
   WriteInt(L"NpcMotion", g_config.npc_motion);
   WriteInt(L"ObjectBlur", g_config.object_blur);
   WriteInt(L"Reflex", g_config.reflex);
@@ -3333,6 +3336,8 @@ bool StreamWindDraw(command_list* cmd_list, CmdData& data, uint32_t index_count,
     if (g_wind.PrepareTreeJob(tree.wind, tree.wind_size, tree.instances, tree.instances_size, tree.idx_param,
                               tree.index_buffer, tree.index_size, instance_count,
                               static_cast<uint32_t>(std::hash<std::string>()(name)), &job)) {
+      job.scene = draw.scene;
+      job.distance = static_cast<uint32_t>(g_config.wind_tree_distance.load());
       prev_wind = job.copy;
       if (data.tree_batch < 0) {
         const int mode = g_tree_mode.load();
@@ -6134,6 +6139,9 @@ void OnReshadePresent(effect_runtime* runtime) {
     g_skin.set_max_bones(static_cast<uint32_t>(std::clamp(std::atoi(arg.c_str()), 1, 1365)));
   } else if (command == "windtrees") {
     g_config.wind_trees = arg != "off";
+  } else if (command == "treedistance") {
+    if (!arg.empty()) g_config.wind_tree_distance = std::clamp(std::atoi(arg.c_str()), 0, 500);
+    result = "tree wind distance " + std::to_string(g_config.wind_tree_distance.load()) + " m (0 = unlimited)";
   } else if (command == "treebatch") {  // "on", "off" (inline, as before), "verify", "alternate": see g_tree_mode
     if (!arg.empty()) {
       g_tree_mode = arg == "off" ? 0 : arg == "verify" ? 2 : arg == "alternate" ? 3 : 1;
@@ -6539,6 +6547,15 @@ void OnOverlay(effect_runtime* runtime) {
     ImGui::SetItemTooltip("Also gives SpeedTree trees and shrubs motion vectors. Costs about 0.5 ms more in a forest "
                           "at 4K with render scale 0.50, and about %d MB of video memory.",
                           g_config.wind_tree_capacity * 32 + 13);
+    if (g_config.wind_trees) {
+      int distance = g_config.wind_tree_distance.load();
+      if (ImGui::SliderInt("Tree wind distance", &distance, 0, 500, distance ? "%d m" : "Unlimited",
+                           ImGuiSliderFlags_AlwaysClamp))
+        g_config.wind_tree_distance = distance;
+      if (ImGui::IsItemDeactivatedAfterEdit()) SaveConfig();
+      ImGui::SetItemTooltip("If distant trees shimmer, try 50 m. Wind motion fades over the last quarter of "
+                            "the range. Camera motion is preserved. Set 0 for unlimited distance.");
+    }
     ImGui::Unindent();
   }
   if (ImGui::Checkbox("Enemy, NPC and animal motion vectors", &g_config.npc_motion)) SaveConfig();

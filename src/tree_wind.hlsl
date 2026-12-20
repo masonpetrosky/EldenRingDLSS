@@ -28,6 +28,10 @@ cbuffer Args : register(b3) {
   uint g_WindEntries;   // trees in the draw's cbSpeedTreeWind window
   uint g_Instances;     // instances in the draw's cbInstanceData window
   uint g_IndexEntries;  // entries in the draw's g_InstanceIndexBuffer view
+  uint g_TreeDistance;  // 0 keeps the full wind motion at every distance
+};
+cbuffer Scene : register(b4) {
+  float3 g_Camera : packoffset(c3);  // SC_CameraPos, byte 48, in the same map coordinates as mWorld
 };
 ByteAddressBuffer g_IndexBuffer : register(t0);  // g_InstanceIndexBuffer
 RWByteAddressBuffer g_Table : register(u0);      // frame counter at 0, Verify's counts, the two tables from kHeader
@@ -81,6 +85,21 @@ void Insert(uint base, uint h, uint3 key, uint idx) {
   }
 }
 
+// Fade the time difference between the two poses over the final quarter of the range.
+// The previous camera still transforms the previous pose. The tree itself keeps swaying
+// normally, and storing the full current state keeps history valid as the camera moves.
+float WindWeight(uint3 key) {
+  if (g_TreeDistance == 0) return 1;
+  const float d = distance(asfloat(key), g_Camera);
+  return 1 - smoothstep(0.75 * g_TreeDistance, (float)g_TreeDistance, d);
+}
+
+uint4 PreviousWind(uint4 current, uint4 stored, float weight) {
+  if (weight >= 1) return stored;
+  if (weight <= 0) return current;
+  return asuint(lerp(asfloat(current), asfloat(stored), weight));
+}
+
 // Root views have no bounds checks: an instance the game's buffers do not hold is left alone.
 [numthreads(64, 1, 1)]
 void Patch(uint3 id : SV_DispatchThreadID) {
@@ -95,12 +114,13 @@ void Patch(uint3 id : SV_DispatchThreadID) {
   Insert(TableBase(frame), h, key, idx);
   const uint previous = Find(TableBase(frame + 1), h, key);
   const uint dest = idx * kEntry;
+  const float weight = previous != kNone ? WindWeight(key) : 0;
   // ?: evaluates both sides: the table load needs a valid address even when there is no previous entry.
   const uint source = previous != kNone ? previous : TableBase(frame);
   for (uint k = 0; k < 17; ++k) {
     const uint4 stored = g_Table.Load4(source + 32 + k * 16);
     const uint4 current = asuint(g_Wind[idx * 17 + k]);
-    g_Out.Store4(dest + k * 16, previous != kNone ? stored : current);
+    g_Out.Store4(dest + k * 16, PreviousWind(current, stored, weight));
   }
 }
 
@@ -124,13 +144,14 @@ void Verify(uint3 id : SV_DispatchThreadID) {
   const uint frame = g_Table.Load(0);
   const uint previous = Find(TableBase(frame + 1), h, key);
   const uint mine = Find(TableBase(frame), h, key);
+  const float weight = previous != kNone ? WindWeight(key) : 0;
   // ?: evaluates both sides: the table loads need valid addresses even without an entry.
   const uint source = previous != kNone ? previous : TableBase(frame);
   const uint stored = mine != kNone ? mine : TableBase(frame);
   bool copy_same = true, entry_same = true;
   for (uint k = 0; k < 17; ++k) {
     const uint4 current = asuint(g_Wind[idx * 17 + k]);
-    const uint4 expected = previous != kNone ? g_Table.Load4(source + 32 + k * 16) : current;
+    const uint4 expected = PreviousWind(current, g_Table.Load4(source + 32 + k * 16), weight);
     copy_same = copy_same && all(g_Out.Load4(idx * kEntry + k * 16) == expected);
     entry_same = entry_same && all(g_Table.Load4(stored + 32 + k * 16) == current);
   }

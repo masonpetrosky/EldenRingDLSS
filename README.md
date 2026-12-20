@@ -188,6 +188,7 @@ documents each key.
 | `WindMotion` | 0 | Motion vectors for wind-animated vegetation. |
 | `WindMode` | 1 | 1 = ported grass shader plus tree replay; 0 = stream output for everything. |
 | `WindTrees` | 1 | Include SpeedTree trees and shrubs, about 0.5 ms in a forest at 4K and 50% (`WindTreeCapacity`: millions of vertices per frame). |
+| `WindTreeDistance` | 0 | Limit tree wind motion in metres from the camera. Set 0 for unlimited or try 50 for distant shimmer. The last quarter fades to camera motion alone. |
 | `NpcMotion` | 0 | Motion vectors for enemies, NPCs and animals. |
 | `ObjectBlur` | 0 | With the game's Motion Blur on, blur only moving objects, not camera turns. |
 | `Reflex` | 0 | NVIDIA Reflex low-latency mode (experimental). |

@@ -38,7 +38,7 @@ constexpr uint64_t kTreeTableSize = 256 + 2ull * kTreeSlots * (32 + 272);
 // in a Limgrave forest (2026-10-21).
 constexpr uint64_t kTreeRingSize = 8ull << 20;
 constexpr uint32_t kTreeCounts = 64;  // table header bytes read back: the frame counter and tree_wind.hlsl's Verify counts
-constexpr UINT kTreeArgCount = 6;     // tree_wind.hlsl's Args
+constexpr UINT kTreeArgCount = 7;     // tree_wind.hlsl's Args
 constexpr uint32_t kDebugVertices = 64;
 constexpr uint32_t kDebugFilled = 0, kDebugPrev = 256, kDebugCur = kDebugPrev + kDebugVertices * 16,
                    kDebugSlot = kDebugCur + kDebugVertices * 16, kDebugSize = kDebugSlot + 4096;
@@ -89,7 +89,7 @@ bool WindMotion::Init(ID3D12Device* device, uint32_t capacity) {
 
   // Tree wind: wind, instance data and index offset as root CBVs, the index buffer as a root SRV, the table and the
   // output copy as root UAVs, then the instance count, shader, table mask and window sizes as root constants.
-  D3D12_ROOT_PARAMETER tree_params[7] = {};
+  D3D12_ROOT_PARAMETER tree_params[8] = {};
   for (UINT i = 0; i < 3; ++i) {
     tree_params[i].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV;
     tree_params[i].Descriptor = {i, 0};
@@ -102,7 +102,9 @@ bool WindMotion::Init(ID3D12Device* device, uint32_t capacity) {
   tree_params[5].Descriptor = {1, 0};
   tree_params[6].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
   tree_params[6].Constants = {3, 0, kTreeArgCount};
-  const D3D12_ROOT_SIGNATURE_DESC tree_desc = {7, tree_params, 0, nullptr, D3D12_ROOT_SIGNATURE_FLAG_NONE};
+  tree_params[7].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV;
+  tree_params[7].Descriptor = {4, 0};  // cbSceneParam
+  const D3D12_ROOT_SIGNATURE_DESC tree_desc = {8, tree_params, 0, nullptr, D3D12_ROOT_SIGNATURE_FLAG_NONE};
   tree_rs_ = CreateRootSignature(device, tree_desc);
   compute.pRootSignature = tree_rs_;
   compute.CS = {kTreeWindPatchCs, sizeof(kTreeWindPatchCs)};
@@ -500,9 +502,10 @@ void WindMotion::BindTreeJob(ID3D12GraphicsCommandList* cmd, const TreeJob& job)
   cmd->SetComputeRootConstantBufferView(2, job.idx_param);
   cmd->SetComputeRootShaderResourceView(3, job.index_buffer);
   cmd->SetComputeRootUnorderedAccessView(5, job.copy);
-  const uint32_t args[kTreeArgCount] = {job.instance_count, job.model,          kTreeSlots - 1,
-                                        job.wind_entries,   job.instance_slots, job.index_entries};
+  const uint32_t args[kTreeArgCount] = {job.instance_count, job.model, kTreeSlots - 1, job.wind_entries,
+                                        job.instance_slots, job.index_entries, job.scene ? job.distance : 0};
   cmd->SetComputeRoot32BitConstants(6, kTreeArgCount, args, 0);
+  cmd->SetComputeRootConstantBufferView(7, job.scene ? job.scene : job.wind);
 }
 
 bool WindMotion::RecordTreeJobs(ID3D12GraphicsCommandList* cmd, const std::vector<TreeJob>& jobs) {

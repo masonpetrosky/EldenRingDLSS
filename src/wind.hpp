@@ -68,6 +68,8 @@ class WindMotion {
     D3D12_GPU_VIRTUAL_ADDRESS wind = 0, instances = 0, idx_param = 0, index_buffer = 0;
     D3D12_GPU_VIRTUAL_ADDRESS copy = 0;  // the patched copy: bind it as cbSpeedTreeWind for the previous pose
     uint32_t instance_count = 0, model = 0, wind_entries = 0, instance_slots = 0, index_entries = 0;
+    D3D12_GPU_VIRTUAL_ADDRESS scene = 0;  // camera position in cbSceneParam
+    uint32_t distance = 0;                // fade wind motion out by this distance in metres, 0 for unlimited
   };
   // Plans the patch for a tree draw: `wind` and `wind_size` are the draw's cbSpeedTreeWind, `instances` and
   // `instances_size` its cbInstanceData (pixel stage), `idx_param` its cbInstanceIdxParam, `index_buffer` and
