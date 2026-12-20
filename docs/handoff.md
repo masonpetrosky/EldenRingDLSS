@@ -1,11 +1,43 @@
-# Handoff: Elden Ring DLSS, state on 2026-10-23
+# Elden Ring DLSS handoff
 
-A ReShade 6.8 add-on (`src/`, built as `EldenRingDLSS.addon64`) loaded through me3 that replaces Elden Ring's TAA
-with DLSS. Full history and measurements are in `docs/recon.md` (rendering, upscaling, motion vectors) and
-`docs/raytracing.md` (ray tracing, Ray Reconstruction, our ray generation shaders); this file is the short version
-for picking up.
+## 0.4.2 · 2026-12-20
 
-## Where things stand
+Start with the [support guide](support.md) and [changelog](../CHANGELOG.md). This D3D12
+add-on uses ReShade API 21. Use the 6.9.1 full add-on runtime and matching headers.
+Check any local installation notes in `docs/handoff.local.md` if present. Keep per-machine
+instructions, unpublished reports, local captures and logs out of commits.
+
+- **Compatibility.** Source headers match ReShade v6.9.1 (564c6c1b) and its Dear ImGui
+  submodule (144727fa). API 21 passes GPU addresses to the acceleration structure and ray
+  dispatch events. Check the custom shadow and AO counters as well as the NGX status.
+  A running RR feature alone was insufficient to catch missing ray replacements.
+- **Weather.** Rain and drifting lights use indirect draws into the upscaled scene.
+  `indirectfx off` and `indirectfx on` toggle the correction for comparisons.
+  `passlog` marks the draws as `indirect expanded to target`. The state is restored
+  before the next graphics draw. Native resolution skips the correction.
+- **Tree wind.** `treedistance 50` fades only wind motion from 37.5 to 50 m. Use
+  `treedistance 0` to restore unlimited range. Keep separate test cases for distant
+  canopy shimmer, strong moving shadows with FG off, and brief high-FPS flashes with FG on.
+- **Scale changes.** Check both render dimensions and mip bias. Only the latter needs a
+  restart. `--gpu` exercises SR and RR at 67%, 85%, 80%, 99% and 100%. See
+  [reconstruction notes](recon.md) for the rest transition and geometry test.
+- **Open.** The intermittent high-FPS flash needs a reliable reproducer. At 1080p SDR in
+  Mistwood, 67% preset L, a development run with 2x FG showed isolated dark frames.
+  Later controls with and without FG were inconclusive. Avoid claiming a fix. The Linux
+  fallback, optional Proton FG, DSR on laptops and interactions with other loaders need
+  confirmation on the affected systems.
+
+See the [build and GPU checks](../README.md#building). The package script checks NVIDIA
+signatures and verifies each archived file against the build. Test the resulting zip offline
+with an isolated me3 profile and a separate save. Check that the screen switches into the
+intended color space after the title screen. Preserve the original graphics file.
+
+## Historical notes from October 2026
+
+The following entries describe previous builds and test environments. See the release guide
+above for current installation instructions.
+
+## Status in October
 
 | Stage | Status |
 | --- | --- |
@@ -127,15 +159,8 @@ Maximum, motion blur off, 4K, HDR on. Game version: App Ver. 1.17.2 = `eldenring
 = 2.7.1.0 before; a copy of that exe is in `Documents\Tools\Ghidra\input`). After a game update, run
 `build/erdlss_regressions.exe --exe <eldenring.exe>` before testing in game.
 
-## Working rules (from the user)
+## Capture notes
 
-- Ask the user to be at the PC before launching the game, and wait for "ready" (loaded in, controls released)
-  before in-game tests. Never load into the world without them (their character could be attacked). For daylight,
-  they can rest at a grace and "Pass time" to Noon.
-- Questions requiring the user's action stay pending until they answer. Do not put a response deadline or a
-  countdown on these questions; the user explicitly requested this on 2026-10-12.
-- The user is fine with commits being pushed to GitHub without asking. Anything else outward-facing (Nexus,
-  Reddit, forums, releases) is confirmed per action; the user posts with their own accounts.
 - HDR: the vanilla game starts in SDR and switches to HDR at the first main-menu click. ReShade.log's output line
   never sees the switch, so don't conclude HDR is off from it. Remote `capture` shots carry the same stale tag (space 1
   in the .txt while the image is HDR10 PQ, e.g. the 2026-10-11 showcase shots); if a converted shot looks flat and
@@ -248,7 +273,7 @@ Details: `docs/raytracing.md`, "Our own shadow ray generation shader in the game
   the shadow denoiser on and with RR off; calmer at 67% and DLAA). The user keeps 50% for the frame rate (50% 58,
   58% 49, 67% 46 fps at that spot with RR).
 
-## Next steps
+## October follow-up
 
 **Done 2026-10-21 (the user's requests of 2026-10-20):** the castle courtyard (52 -> 70 fps: the NPC patches' barriers,
 `docs/recon.md`, "The castle courtyard"), DLSS Frame Generation (`docs/recon.md`, "DLSS Frame Generation"; the user
@@ -323,7 +348,7 @@ G-buffer"): about 1.5 ms saved in a forest. All of it went out as 0.4.0 the same
    transitions passed on 2026-10-12), performance of the stretch and full-size post-processing (about 1 ms), and
    removing dead experiments (`drs_probe.*`, `engine_resolution.*`, `hw_breakpoints.*`).
 
-## Recent commits
+## Earlier commits
 
 See `git log`. 2026-10-12: GPU profiler (fe36062, resolve fixed in 7f1dee1), fast-travel fix
 (6c124ae), foliage switches and the refit/flicker fixes (83545fe, untested). 2026-10-11: release packaging and README (bf33a45, d20a54c, 28007e3, 3962d3e); our ray generation
