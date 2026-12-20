@@ -41,17 +41,23 @@ motion resolve and ordinary RR if it cannot create the additional targets. Compa
 
 Single-machine measurements at Summonwater Village, 3840×2160 HDR, RTX 5070 Ti, RT Maximum, Frame Generation
 off. Full vegetation updates throughout. Two seven-second runs at each setting in on/off/off/on order per size.
-Each run was paired with a 72-frame desktop crop. The columns for the two trees are reductions in the 90th
-percentile of temporal noise across the crop. For each pixel use the standard deviation of second differences
-of high-pass log luminance, divided by √6. This measures rapid changes including some real movement.
+Each run was paired with a 72-frame desktop crop. For FPS, divide 1,000 by the mean positive PresentMon
+`MsBetweenPresents` in each run, then average the two rates before rounding. For the two tree columns,
+take log2 of linear luminance plus 0.008 and subtract a 5×5 Gaussian blur (σ = 0.85 pixels). At each pixel
+take the standard deviation of the temporal second differences divided by √6. Find the 90th percentile over
+the crop and average the two runs per setting. The reduction is 100 × (1 − on/off). This counts some real
+movement as well as shimmer.
 
 | Render size | FPS off | FPS on | Tree by arch | Tree against sky |
 | --- | ---: | ---: | ---: | ---: |
-| 3840×2160 | 33.5 | 33.5 | 19% | 16% |
-| 2572×1448 | 49.7 | 49.5 | 15% | 7% |
-| 1920×1080 | 61.5 | 61.2 | 30% | 22% |
+| 3840×2160 | 33.50 | 33.44 | 18.95% | 15.83% |
+| 2572×1448 | 49.61 | 49.52 | 14.46% | 6.64% |
+| 1920×1080 | 61.46 | 61.19 | 29.80% | 21.68% |
 
-In that run the spatial high-pass magnitude fell by up to 6%. Lighting and weather matter. A later rain
+At 1920×1080 both runs with the hint measured lower than either run without it at both trees. At native
+the two ranges overlapped at the arch, and at 2572×1448 they overlapped against the sky. The decimals
+make the calculation reproducible. Two short runs cannot establish that precision across weather or scenes.
+Spatial high-pass magnitude fell by up to 6%. Lighting and weather matter. A later rain
 sequence showed no consistent improvement in the upper tail at the arch. In a separate comparison with the
 previous refit policy, full updates added about 2.3 ms per rendered frame. The cost varies with the scene.
 
