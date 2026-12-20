@@ -537,6 +537,10 @@ resource_view g_mask_uav = {0};
 std::unordered_map<uint64_t, resource_view> g_stencil_views;  // stencil copy -> its R8_UINT view
 
 float g_applied_mip_bias = 0.0f;  // bias in effect for this session (fixed at startup)
+float TextureBias(float base, float scale) { return base + std::log2(scale); }
+bool TextureBiasPending(float current, float base, float scale) {
+  return std::fabs(current - TextureBias(base, scale)) >= 0.005f;
+}
 std::atomic<uint64_t> g_biased_samplers{0};
 
 // Development dump of the TAA's inputs (remote command "mv <frames> [name]"): g_MoveTex, SourceTex and
@@ -1063,7 +1067,7 @@ void DumpTaaInputs(command_list* cmd_list) {
 // Saves the dumped frames once the GPU has finished them: raw rows without padding plus a .txt with
 // width, height, format, frame index, the scene exposure and the frame's tree wind patches recorded before their lists
 // and inline. Returns the result line for remote.done.
-std::string WriteDumps(command_queue* queue) {
+std::string WriteDumps(command_queue* queue, bool rr) {
   queue->wait_idle();
   std::lock_guard lock(g_dump_mutex);
   const fs::path dir = g_addon_dir / L"shots";
@@ -1074,7 +1078,7 @@ std::string WriteDumps(command_queue* queue) {
     std::lock_guard scene_lock(g_scene_mutex);
     exposure = g_scene.exposure;
   }
-  size_t frames = 0, stencils = 0, masks = 0;
+  size_t frames = 0, stencils = 0, masks = 0, saved = 0;
   for (const Readback& r : g_dumps) {
     void* mapped = nullptr;
     if (g_device.load()->map_buffer_region(r.buffer, 0, UINT64_MAX, map_access::read_only, &mapped)) {
@@ -1086,6 +1090,7 @@ std::string WriteDumps(command_queue* queue) {
       std::ofstream(dir / (r.name + ".txt")) << r.width << " " << r.height << " " << static_cast<int>(r.fmt) << " "
                                              << (r.frame - g_dump_start) << " " << exposure
                                              << (r.note.empty() ? "" : " ") << r.note << "\n";
+      saved += out.good();
       frames += r.fmt == format::r16g16_float;
       stencils += r.bytes_per_pixel == 1 && r.fmt != format::r8_unorm;
       masks += r.fmt == format::r8_unorm;
@@ -1093,6 +1098,7 @@ std::string WriteDumps(command_queue* queue) {
     g_device.load()->destroy_resource(r.buffer);
   }
   g_dumps.clear();
+  if (rr) return "saved " + std::to_string(saved) + " of 4 RR buffers as shots/" + g_dump_name + "_*.bin";
   return "saved " + std::to_string(frames) + " frames (" + std::to_string(stencils) + " with stencil, " +
          std::to_string(masks) + " with mask) as shots/" +
          g_dump_name + "_mv_NN.bin";
@@ -2062,6 +2068,7 @@ bool ReplaceTaa(command_list* cmd_list, CmdData& data, const float screen[2]) {
     std::lock_guard dump_lock(g_dump_mutex);
     if (!g_rr_dump_name.empty()) {
       const uint64_t frame = g_frame.load();
+      g_dump_start = g_dump_last = frame;
       const std::string& n = g_rr_dump_name;
       CopyToReadback(cmd_list, resource{reinterpret_cast<uint64_t>(in.normal_roughness)}, frame, n + "_normal",
                      resource_usage::shader_resource_non_pixel);
@@ -2442,6 +2449,7 @@ void OnDestroyDevice(device* dev) {
     for (const Readback& r : g_dumps) dev->destroy_resource(r.buffer);
     g_dumps.clear();
     g_dump_remaining = 0;
+    g_rr_dump_name.clear();
   }
   if (g_exposure_upload != 0) {
     dev->unmap_buffer_region(g_exposure_upload);
@@ -6008,10 +6016,12 @@ void OnReshadePresent(effect_runtime* runtime) {
     {
       std::lock_guard lock(g_dump_mutex);
       if (g_dump_remaining.load() > 0 && frame > g_dump_start + 600) g_dump_remaining = 0;  // no TAA (menu?)
-      done = g_dump_remaining.load() == 0 && g_burst_finals.load() == 0 && frame > g_dump_last + 3;
+      if (!g_rr_dump_name.empty() && frame > g_dump_start + 240) g_rr_dump_name.clear();
+      done = g_rr_dump_name.empty() && g_dump_remaining.load() == 0 && g_burst_finals.load() == 0 &&
+             frame > g_dump_last + 3;
     }
     if (done) {
-      FinishRemote(dump_request, WriteDumps(runtime->get_command_queue()));
+      FinishRemote(dump_request, WriteDumps(runtime->get_command_queue(), dump_request.rfind("rrdump ", 0) == 0));
       dump_request.clear();
     }
     return;
@@ -6426,8 +6436,12 @@ void OnReshadePresent(effect_runtime* runtime) {
              std::to_string(g_rr_preset.load()) + "; " + DlssStatus();
   } else if (command == "rrdump") {
     std::lock_guard lock(g_dump_mutex);
-    g_rr_dump_name = arg.empty() ? "rr" : arg;
-    result = "dumping the next Ray Reconstruction frame's guides to shots/" + g_rr_dump_name + "_*.bin";
+    g_dump_name = arg.empty() ? "rr" : arg;
+    g_dump_start = g_frame.load() + 1;
+    g_dump_last = 0;
+    g_rr_dump_name = g_dump_name;
+    dump_request = command + " " + arg;
+    return;
   } else if (command == "rr") {
     // rr on|off: Ray Reconstruction instead of super resolution (saved)
     if (!arg.empty()) {
@@ -6649,6 +6663,9 @@ void OnOverlay(effect_runtime* runtime) {
   if (DlssEnabled() && g_input_width.load() != 0)
     ImGui::Text("  rendering %ux%u of %ux%u", g_input_width.load(), g_input_height.load(), g_render_width.load(),
                 g_render_height.load());
+  if (DlssEnabled() && TextureBiasPending(g_applied_mip_bias, g_config.mip_bias, g_config.render_scale.load()))
+    ImGui::Text("  Scale is live. Restart to update texture mip bias from %+.2f to %+.2f.",
+                g_applied_mip_bias, TextureBias(g_config.mip_bias, g_config.render_scale.load()));
   if (g_render_scale_missing) ImGui::Text("  the engine's scale control was not found; rendering at full size");
   if (ImGui::Checkbox("Native-size water reflections", &g_config.water_reflections)) SaveConfig();
   ImGui::SetItemTooltip("Below a 100%% render scale the game traces the water's reflections at the render scale too: "
@@ -6788,7 +6805,7 @@ void Initialize(HMODULE module) {
   LoadConfig();
   // The bias is baked into samplers as the game creates them, so it follows the DLSS settings at startup. Below full
   // size, textures need log2(render / output) more (NVIDIA's guidance).
-  g_applied_mip_bias = g_config.enabled ? g_config.mip_bias + std::log2(g_config.render_scale) : 0.0f;
+  g_applied_mip_bias = g_config.enabled ? TextureBias(g_config.mip_bias, g_config.render_scale.load()) : 0.0f;
   char text[160];
   std::snprintf(text, sizeof(text), "Loaded. DLSS %s; render scale %.2f; toggle key %d; texture mip bias %+.2f.",
                 g_config.enabled ? "on" : "off", g_config.render_scale.load(), g_config.toggle_key, g_applied_mip_bias);

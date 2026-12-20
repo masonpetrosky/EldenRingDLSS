@@ -223,6 +223,9 @@ void CheckResourceDestruction() {
 }
 
 void CheckScaleTransitions() {
+  Check(!TextureBiasPending(-2.0f, -1.0f, 0.5f) && TextureBiasPending(-2.0f, -1.0f, 1.0f) &&
+            TextureBiasPending(-1.0f, -1.0f, 0.67f) && !TextureBiasPending(-1.0f, -1.0f, 1.0f),
+        "show restart guidance only while the texture mip bias differs from the active scale");
   using erdlss::EffectiveFgMode;
   using erdlss::NeedsFgReset;
   Check(EffectiveFgMode(-1, false, 5) == 0 && EffectiveFgMode(-1, true, 5) == -1,
