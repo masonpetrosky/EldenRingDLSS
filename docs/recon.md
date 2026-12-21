@@ -474,6 +474,9 @@ of a pixel per frame at 4K, invisible (the user never noticed them move) and not
 
 ## Stage 3, round 2: looking for the dynamic-resolution switch (2026-10-09)
 
+The experiments named here (`engine_resolution`, `hw_breakpoints`, `drs_probe` and their `drs*` and `hw*` remotes) did
+their job and were removed on 2026-12-21; their source is in the Git history up to 64dd9aa.
+
 Corrections to the 2026-10-08 notes above:
 - `0x141A340F0` does not fill cbSceneParam. Decompiled, it builds 0x160-byte per-view blocks (`memset(.., 0x160)`)
   from its 0x120-byte view list; view+0xF4 lands in such a block, not in `SC_DynamicResolution_ScreenPercentage`.

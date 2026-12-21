@@ -1,5 +1,5 @@
 # Sends one command to the dev build's remote control (remote.txt in the dev folder) and prints its answer.
-#   pwsh tools/remote.ps1 "drsforce primary 0.67"
+#   pwsh tools/remote.ps1 "scale 0.67"
 param(
   [Parameter(Mandatory)][string]$Command,
   [string]$Folder = "$env:LOCALAPPDATA\garyttierney\me3\config\profiles\natives\EldenRingDLSS-dev"

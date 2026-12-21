@@ -48,7 +48,7 @@ pwsh tools/package.ps1                                         # release zip in 
 
 ## Known traps
 
-- **Never arm hardware breakpoints** (`src/hw_breakpoints.*`): the game's anti-tamper ends it about 30 s later.
+- **Never arm hardware breakpoints** in the game: its anti-tamper ends it about 30 s later.
 - RR counts as working only when the custom ray counters move too (`rtgen`, `rtinfo`, `rr`). RR once ran with every ray
   replacement missing. RR needs the game's own ray tracing on.
 - The remote's `dlss` without an argument switches DLSS **off**. F9 saves `Enabled` to the ini, so check `Enabled=1` before
@@ -78,4 +78,3 @@ pwsh tools/package.ps1                                         # release zip in 
 4. Waiting for affected systems: Proton startup (issue #1) and Proton FG, DSR on laptops, other loaders.
 5. The Limgrave forest measured 48.8 fps on 2026-10-21 (4K, 50%, ray tracing Maximum); our rays through foliage were the
    largest saving left (`docs/raytracing.md`, "GPU profile").
-6. Dead experiments to remove: `drs_probe.*`, `engine_resolution.*`, `hw_breakpoints.*`.

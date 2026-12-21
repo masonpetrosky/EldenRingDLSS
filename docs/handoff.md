@@ -378,8 +378,7 @@ G-buffer"): about 1.5 ms saved in a forest. All of it went out as 0.4.0 the same
    writes the other characters' stencil class (docs/recon.md, "A ghost without motion vectors"). It happened once
    (four materials, just before the user quit); a fight with soldiers in the player's armor would confirm it.
 8. Older items: broader robustness (the first frame of a new command-list kind; targeted live scale and resolution
-   transitions passed on 2026-10-12), performance of the stretch and full-size post-processing (about 1 ms), and
-   removing dead experiments (`drs_probe.*`, `engine_resolution.*`, `hw_breakpoints.*`).
+   transitions passed on 2026-10-12), performance of the stretch and full-size post-processing (about 1 ms).
 
 ## Earlier commits
 
