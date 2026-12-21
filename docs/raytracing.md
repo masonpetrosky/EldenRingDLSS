@@ -30,6 +30,25 @@ desktop clips cannot prove the game updates each light smoothly. For another rep
 time, weather, camera and shadow edge. Check a dry, static surface as a control and compare the
 raw visibility against the corresponding RR output before changing history or ray counts.
 
+### Shadow edge follow-up
+
+The water ripples even if a shadow holds still. Check edge position as well as whole-patch
+brightness. At 4K HDR and RR F, track horizontal profiles in the 140×38 area at (1080, 1384).
+Keep clear rows spanning both dark and lit water. Interpolate coverage through the middle 40%
+of the light range. For each interval take the absolute value of the median signed shift across
+those rows. A one-pixel offset of the measurement window on these profiles returned one pixel.
+
+| Mode | Samples per clip | Rows A / B | 95th percentile A / B (px) | Max A / B (px) |
+| --- | ---: | ---: | ---: | ---: |
+| Native | 192 | 36 / 33 | 0.180 / 0.214 | 0.303 / 0.374 |
+| Quality | 240 | 35 / 32 | 0.125 / 0.135 | 0.190 / 0.278 |
+| Performance | 272 | 35 / 33 | 0.122 / 0.105 | 0.172 / 0.228 |
+
+With fixed brightness references for each clip instead of local estimates per sample, the
+largest step across all six was 0.402 px. This limits the amount of coherent, sustained edge
+movement seen at this spot. It would miss a change confined to a small section, or a shadow
+that paused. Rates and weather differed. Do not use the table to rank modes for stability.
+
 ## 0.4.3 verification · 2026-12-20
 
 This section supersedes the older experiments below. The add-on no longer skips skinned or vegetation animation
