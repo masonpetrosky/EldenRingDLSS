@@ -20,6 +20,7 @@ $files = [ordered]@{
   'licenses/NVIDIA-RTX-SDKs-LICENSE.txt' = 'third_party/dlss/LICENSE.txt'
   'licenses/ReShade-LICENSE.md' = 'third_party/reshade/LICENSE.md'
   'licenses/ImGui-LICENSE.txt' = 'third_party/imgui/LICENSE.txt'
+  'licenses/miniz-LICENSE.txt' = 'third_party/miniz/LICENSE'
   'licenses/NVAPI-LICENSE.txt' = 'third_party/nvapi/License.txt'
   'licenses/Streamline-LICENSE.txt' = 'third_party/streamline/LICENSE.txt'
   'licenses/Reflex-LICENSE.txt' = 'third_party/streamline/reflex.license.txt'

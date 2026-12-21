@@ -94,7 +94,7 @@ void CheckLightWatch(const fs::path& path) {
   Check(!watch.active() && status.rfind("stopped, 200 frames, 995 passes, 1 constants changed", 0) == 0, status.c_str());
   std::ifstream in(path, std::ios::binary);
   char magic[4] = {};
-  Check(in.read(magic, 4) && std::string_view(magic, 4) == "LWT3", "the recording must start with its mark");
+  Check(in.read(magic, 4) && std::string_view(magic, 4) == "LWT4", "the recording must start with its mark");
 
   // Kept in memory: only the last half second, with the names of passes and pipelines from before it.
   watch.StartRing(0.5);
@@ -113,6 +113,179 @@ void CheckLightWatch(const fs::path& path) {
   Check(watch.active() && !watch.RingParts().empty(), "saving must not stop the ring");
   watch.Stop();
   Check(!watch.active() && watch.RingParts().empty(), "stopping empties the ring");
+}
+
+std::map<std::string, std::string> ReadZip(const fs::path& path) {
+  std::ifstream in(path, std::ios::binary);
+  const std::string bytes((std::istreambuf_iterator<char>(in)), {});
+  std::map<std::string, std::string> files;
+  mz_zip_archive zip = {};
+  Check(mz_zip_reader_init_mem(&zip, bytes.data(), bytes.size(), 0) != 0, "a report must be a readable zip");
+  for (mz_uint i = 0; i < mz_zip_reader_get_num_files(&zip); ++i) {
+    mz_zip_archive_file_stat stat = {};
+    size_t size = 0;
+    Check(mz_zip_reader_file_stat(&zip, i, &stat) != 0, "read a zip entry");
+    void* const data = mz_zip_reader_extract_to_heap(&zip, i, &size, 0);
+    Check(data != nullptr, "unpack a zip entry");
+    files[stat.m_filename].assign(static_cast<const char*>(data), size);
+    mz_free(data);
+  }
+  mz_zip_reader_end(&zip);
+  return files;
+}
+
+// The brightness picture on the GPU: left half 1, right half 4, with a NaN that must not spread.
+void CheckReportPicture() {
+  using Microsoft::WRL::ComPtr;
+  ComPtr<ID3D12Device> device;
+  ComPtr<ID3D12CommandQueue> queue;
+  ComPtr<ID3D12CommandAllocator> allocator;
+  ComPtr<ID3D12GraphicsCommandList> list;
+  ComPtr<ID3D12Fence> fence;
+  ComPtr<ID3D12Resource> scene, upload;
+  const D3D12_COMMAND_QUEUE_DESC queue_desc = {};
+  Check(SUCCEEDED(D3D12CreateDevice(nullptr, D3D_FEATURE_LEVEL_12_0, IID_PPV_ARGS(&device))) &&
+            SUCCEEDED(device->CreateCommandQueue(&queue_desc, IID_PPV_ARGS(&queue))) &&
+            SUCCEEDED(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&allocator))) &&
+            SUCCEEDED(device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, allocator.Get(), nullptr, IID_PPV_ARGS(&list))) &&
+            SUCCEEDED(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence))), "create a device for the picture");
+  constexpr uint32_t w = 1280, h = 720, pitch = w * 8;
+  D3D12_HEAP_PROPERTIES heap = {};
+  heap.Type = D3D12_HEAP_TYPE_DEFAULT;
+  D3D12_RESOURCE_DESC desc = {};
+  desc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+  desc.Width = w, desc.Height = h, desc.DepthOrArraySize = desc.MipLevels = 1;
+  desc.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
+  desc.SampleDesc.Count = 1;
+  desc.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+  Check(SUCCEEDED(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COPY_DEST, nullptr,
+                                                  IID_PPV_ARGS(&scene))), "create a scene texture");
+  heap.Type = D3D12_HEAP_TYPE_UPLOAD;
+  D3D12_RESOURCE_DESC buffer = {};
+  buffer.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+  buffer.Width = uint64_t{pitch} * h, buffer.Height = buffer.DepthOrArraySize = buffer.MipLevels = 1;
+  buffer.SampleDesc.Count = 1;
+  buffer.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+  Check(SUCCEEDED(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &buffer, D3D12_RESOURCE_STATE_GENERIC_READ,
+                                                  nullptr, IID_PPV_ARGS(&upload))), "create an upload buffer");
+  uint16_t* pixels = nullptr;
+  Check(SUCCEEDED(upload->Map(0, nullptr, reinterpret_cast<void**>(&pixels))), "map the upload buffer");
+  const uint16_t one = DirectX::PackedVector::XMConvertFloatToHalf(1.0f), four = DirectX::PackedVector::XMConvertFloatToHalf(4.0f);
+  for (uint32_t y = 0; y < h; ++y)
+    for (uint32_t x = 0; x < w * 4; ++x) pixels[y * w * 4 + x] = y < 20 && x < 80 ? uint16_t{0x7E00} : x < w * 2 ? one : four;
+  upload->Unmap(0, nullptr);
+  D3D12_TEXTURE_COPY_LOCATION to = {scene.Get(), D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {}}, from = {};
+  from.pResource = upload.Get();
+  from.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+  from.PlacedFootprint.Footprint = {desc.Format, w, h, 1, pitch};
+  list->CopyTextureRegion(&to, 0, 0, 0, &from, nullptr);
+  D3D12_RESOURCE_BARRIER barrier = {};
+  barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+  barrier.Transition = {scene.Get(), 0, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS};
+  list->ResourceBarrier(1, &barrier);
+  erdlss::ReportPicture picture;
+  Check(picture.Record(list.Get(), scene.Get(), 10) && picture.Record(list.Get(), scene.Get(), 11), "record two pictures");
+  Check(!picture.Record(list.Get(), upload.Get(), 12) && !picture.failed(), "an unsupported format is left out, not a failure");
+  Check(SUCCEEDED(list->Close()), "the picture's commands must be valid");
+  ID3D12CommandList* lists[] = {list.Get()};
+  queue->ExecuteCommandLists(1, lists);
+  Check(SUCCEEDED(queue->Signal(fence.Get(), 1)) && SUCCEEDED(fence->SetEventOnCompletion(1, nullptr)) &&
+            device->GetDeviceRemovedReason() == S_OK, "run the picture on the GPU");
+  std::vector<uint64_t> taken;
+  bool right = true;
+  const auto take = [&](uint64_t frame, const uint8_t* tiles) {
+    taken.push_back(frame);
+    for (uint32_t y = 0; y < 36; ++y)
+      for (uint32_t x = 0; x < 64; ++x) {
+        const int value = tiles[y * 64 + x], expected = y == 0 && x == 0 ? 0 : x < 32 ? 140 : 160;
+        right = right && std::abs(value - expected) <= 1;
+      }
+  };
+  picture.Collect(12, take);
+  Check(taken.empty(), "a picture the GPU may still be drawing must wait");
+  picture.Collect(16, take);
+  Check(taken.size() == 1 && taken[0] == 10, "take the finished picture only");
+  picture.Collect(40, take);
+  picture.Collect(41, take);
+  Check(taken.size() == 2 && taken[1] == 11 && right, "each picture once, with a tenth of a stop per step");
+  picture.Shutdown();
+}
+
+void CheckProblemReport(const fs::path& folder) {
+  namespace report = erdlss::report;
+  using erdlss::LightWatch;
+  // Names of the player and the PC.
+  const std::vector<report::Secret> secrets = {
+      {L"C:\\Users\\Jos\u00e9 Ann", L"<user folder>"}, {L"Jos\u00e9 Ann", L"<user>", true}, {L"Al", L"<user>", true}, {L"DESK-7", L"<computer>", true}};
+  Check(report::Scrub(report::Utf8(L"load c:/users/jos\u00c9 ann/Mods/x.dll"), secrets) == "load <user folder>/Mods/x.dll",
+        "hide the user folder in any case and slash");
+  Check(report::Scrub("Al on desk-7: Also ALL Total_Al al", secrets) == "<user> on <computer>: Also ALL Total_Al <user>",
+        "hide a short name only as a word");
+  Check(report::Scrub("D:\\Users\\someone else\\a.txt \"C:/Users/bob\" E:\\Games", secrets) ==
+            "D:\\Users\\<user>\\a.txt \"C:/Users/<user>\" E:\\Games", "hide other accounts' folders");
+  std::stringstream log;
+  log << "10:00 | INFO  | Initializing crosire's ReShade version '6.9.1'\r\n10:00 | DEBUG | noise\n";
+  for (int i = 0; i < 30; ++i) log << "10:01 | INFO  | [ERDLSS] line " << i << "\n";
+  log << "10:02 | ERROR | something broke\n";
+  const std::string picked = report::PickLog(log, 5, 4);
+  Check(picked.find("noise") == std::string::npos && picked.find("6.9.1'\n") != std::string::npos &&
+            picked.find("line 3\n... 23 lines left out ...\n") != std::string::npos &&
+            picked.find("something broke") != std::string::npos, "keep the log lines that help");
+  Check(report::FileVersion(report::ModulePath(nullptr).parent_path() / L"EldenRingDLSS.addon64") == ERDLSS_VERSION ".0" &&
+            report::FileVersion(L"none") == "unknown",
+        "read a file version");
+
+  // A whole report, from the settings file to the zip, as F8 makes it.
+  std::error_code ec;
+  fs::remove_all(folder / L"reports", ec);
+  fs::create_directories(folder);
+  g_addon_dir = folder;
+  g_ini_path = folder / L"EldenRingDLSS.ini";
+  wchar_t user[MAX_PATH] = {};
+  GetEnvironmentVariableW(L"USERPROFILE", user, MAX_PATH);
+  std::ofstream(g_ini_path) << "[EldenRingDLSS]\nEnabled=1\nProblemReport=1\n";
+  std::ofstream(folder / L"ReShade.log") << "10:00 | INFO  | [ERDLSS] Loaded from " << report::Utf8(user) << "\\Mods.\n";
+  SetReportMode(1);
+  Check(g_light_watch.active() && g_light_watch.compact(), "the setting starts the compact recorder");
+  for (uint64_t frame = 0; frame < 900; ++frame) {
+    std::vector<erdlss::LightDraw> draws;
+    for (uint32_t i = 0; i < 40; ++i) draws.push_back({"GXFlver_Test", frame, 300, 2, {}});
+    erdlss::LightConstants light, zone;
+    light.reg = 1, zone.reg = 3;
+    light.recorded = light.submitted = std::vector<uint8_t>(208, static_cast<uint8_t>(frame));
+    zone.recorded = zone.submitted = std::vector<uint8_t>(64, 7);
+    draws.push_back({"GXEnvMapRegion[Box][DiffSpc][Lerp]", frame, 36, 1, {zone}});
+    if (frame < 600 || frame >= 610) draws.push_back({"GXLightAcc_DPointLightShadowed1", frame, 36, 1, {light}});
+    g_light_watch.Submit(draws, frame);
+    std::vector<uint8_t> tiles(erdlss::ReportPicture::kBytes, 100);
+    if (frame >= 600 && frame < 610) std::fill(tiles.begin(), tiles.begin() + 1000, uint8_t{85});
+    g_light_watch.Picture(frame, tiles.data(), erdlss::ReportPicture::kWidth, erdlss::ReportPicture::kHeight);
+    g_light_watch.EndFrame(frame, 1000.0 + frame / 60.0, {1, 2, 3, 4, 5});
+  }
+  SaveReport();
+  fs::path zip;
+  for (int wait = 0; wait < 100 && zip.empty(); ++wait) {
+    Sleep(100);
+    if (fs::exists(folder / L"reports"))
+      for (const auto& file : fs::directory_iterator(folder / L"reports"))
+        if (file.path().extension() == L".zip") zip = file.path();
+  }
+  Check(!zip.empty(), "the report must be written");
+  Sleep(300);  // its thread still reports the result
+  auto files = ReadZip(zip);
+  Check(files.size() == 3 && files["lighting.bin"].rfind("LWT4", 0) == 0, "a report holds its three files");
+  Check(files["report.txt"].find("Add-on: " ERDLSS_VERSION "\n") != std::string::npos &&
+            files["report.txt"].find("ProblemReport=1") != std::string::npos &&
+            files["report.txt"].find("Loaded files: ") != std::string::npos, "the text has versions, settings and loaded files");
+  Check(files["log.txt"].find("Loaded from <user folder>\\Mods.") != std::string::npos, "the log has no personal folder");
+  for (const auto& [name, body] : files)
+    Check(body.find(report::Utf8(user)) == std::string::npos, "no file names the user folder");
+  Check(fs::file_size(zip) < 1000000, "this report must be small");
+  std::printf("%s: %llu KB\n%s", zip.string().c_str(), static_cast<unsigned long long>(fs::file_size(zip) >> 10),
+              files["report.txt"].c_str());
+  SetReportMode(0);
+  Check(!g_light_watch.active(), "switching it off stops the recorder");
+  CheckReportPicture();
 }
 
 void CheckModelSelection() {  using namespace dlss_models;
@@ -1032,13 +1205,14 @@ int wmain(int argc, wchar_t** argv) {
     CheckLiveBlur();
     if (argc == 3 && std::wstring_view(argv[1]) == L"--gpu") CheckGpuWrappers(fs::absolute(argv[2]).wstring());
     else if (argc == 3 && std::wstring_view(argv[1]) == L"--light") CheckLightWatch(fs::absolute(argv[2]));
+    else if (argc == 3 && std::wstring_view(argv[1]) == L"--report") CheckProblemReport(fs::absolute(argv[2]));
     else if (argc == 2 && std::wstring_view(argv[1]) == L"--water") CheckWaterSsr();
     else if (argc == 2 && std::wstring_view(argv[1]) == L"--npc") CheckSkinMotion();
     else if (argc == 2 && std::wstring_view(argv[1]) == L"--trees") CheckTreeWind();
     else if (argc == 3 && std::wstring_view(argv[1]) == L"--exe") CheckGameExe(fs::absolute(argv[2]).wstring());
     else if (argc != 1)
       throw std::runtime_error(
-          "usage: erdlss_regressions [--gpu <SDK DLL directory> | --light <file> | --water | --npc | --trees | --exe <eldenring.exe>]");
+          "usage: erdlss_regressions [--gpu <SDK DLL directory> | --light <file> | --report <folder> | --water | --npc | --trees | --exe <eldenring.exe>]");
     std::printf("PASS: %d regression checks\n", checks);
     return 0;
   } catch (const std::exception& error) {

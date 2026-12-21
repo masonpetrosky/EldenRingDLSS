@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.24)
-project(EldenRingDLSS VERSION 0.4.4 LANGUAGES CXX)
+project(EldenRingDLSS VERSION 0.4.4 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -29,6 +29,12 @@ endif()
 add_library(reshade_utils STATIC third_party/reshade/state_tracking.cpp)
 target_include_directories(reshade_utils PUBLIC third_party/reshade)
 target_compile_options(reshade_utils PRIVATE /W0)
+
+# miniz 3.1.2 (MIT): the zip of a problem report.
+add_library(miniz STATIC third_party/miniz/miniz.c)
+target_include_directories(miniz SYSTEM PUBLIC third_party/miniz)
+target_compile_definitions(miniz PUBLIC MINIZ_NO_STDIO)
+target_compile_options(miniz PRIVATE /W0)
 
 # Shaders are compiled to DXBC headers with the Windows SDK's fxc: shader(<symbol> <file> <profile> <entry> [defines])
 # writes ${SHADER_DIR}/<symbol>.h with the bytecode array <symbol>. dxil_shader() does the same with the SDK's dxc
@@ -114,6 +120,7 @@ shader(kSkinMotionResolveCs skin_motion.hlsl cs_5_0 Resolve)
 shader(kSkinMotionClearCs skin_motion.hlsl cs_5_0 Clear)
 shader(kSkinMotionAdvanceCs skin_motion.hlsl cs_5_0 Advance)
 shader(kUiAlphaCs ui_alpha.hlsl cs_5_0 main)
+shader(kReportPictureCs report_picture.hlsl cs_5_0 main)
 # Ported grass shaders: per material a fused (default), an unfused and a static vertex shader (the latter two for cost
 # measurements), and the alpha-tested pixel shaders.
 foreach(variant FUSED UNFUSED STATIC)
@@ -150,8 +157,9 @@ set(ERDLSS_RUNTIME_SOURCES src/descriptors.cpp src/dlss.cpp src/wind.cpp src/win
 add_library(EldenRingDLSS SHARED src/addon.cpp ${ERDLSS_RUNTIME_SOURCES} ${CMAKE_BINARY_DIR}/version.rc ${SHADER_HEADERS})
 target_include_directories(EldenRingDLSS PRIVATE src third_party/imgui ${SHADER_DIR})
 target_include_directories(EldenRingDLSS SYSTEM PRIVATE ${DLSS_SDK_DIR}/include ${NVAPI_DIR} ${STREAMLINE_DIR}/include)
-target_link_libraries(EldenRingDLSS PRIVATE reshade_utils ${DLSS_SDK_DIR}/lib/nvsdk_ngx_s.lib
-                      ${NVAPI_DIR}/amd64/nvapi64.lib d3d12 dxgi)
+target_link_libraries(EldenRingDLSS PRIVATE reshade_utils miniz ${DLSS_SDK_DIR}/lib/nvsdk_ngx_s.lib
+                      ${NVAPI_DIR}/amd64/nvapi64.lib d3d12 dxgi version)
+target_compile_definitions(EldenRingDLSS PRIVATE ERDLSS_VERSION="${PROJECT_VERSION}")
 set_target_properties(EldenRingDLSS PROPERTIES SUFFIX ".addon64")
 
 # Development tool: times DLSS outside the game (tools/dlss_bench/dlss_bench.cpp).
@@ -173,7 +181,8 @@ if(ERDLSS_BUILD_TESTS)
   target_include_directories(erdlss_regressions PRIVATE src third_party/imgui ${SHADER_DIR})
   target_include_directories(erdlss_regressions SYSTEM PRIVATE ${DLSS_SDK_DIR}/include ${NVAPI_DIR}
                              ${STREAMLINE_DIR}/include)
-  target_link_libraries(erdlss_regressions PRIVATE reshade_utils ${DLSS_SDK_DIR}/lib/nvsdk_ngx_s.lib
-                        ${NVAPI_DIR}/amd64/nvapi64.lib d3d12 dxgi)
+  target_link_libraries(erdlss_regressions PRIVATE reshade_utils miniz ${DLSS_SDK_DIR}/lib/nvsdk_ngx_s.lib
+                        ${NVAPI_DIR}/amd64/nvapi64.lib d3d12 dxgi version)
+  target_compile_definitions(erdlss_regressions PRIVATE ERDLSS_VERSION="${PROJECT_VERSION}")
   add_test(NAME addon_regressions COMMAND erdlss_regressions)
 endif()

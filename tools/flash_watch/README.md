@@ -35,13 +35,15 @@ alarms on two clean pans. Those pans have no depth, so record the same movement 
 
 ## Flashes too rare to record on purpose
 
-Set `MomentSeconds=30` in `EldenRingDLSS.ini` before the start: the add-on then keeps the last 30 seconds of its light watch
+Set `ProblemReport=2` in `EldenRingDLSS.ini` before the start: the add-on then keeps the last 30 seconds of its light watch
 in memory (named passes, the constants and textures of the lighting passes, frame times, and every pipeline the game creates
 with the driver's time and ours). Start the screen recorder before the game; it waits for it and ends with it:
 
-    flash_watch --moments <game copy>\EldenRingDLSS\shots 30
+    flash_watch --moments <game copy>\EldenRingDLSS\reports 30
 
-F8 (`MomentKey`, a virtual key code) writes `moment_<time>_light.bin`, then the screen recorder writes
-`moment_<time>_screen.bin` and `.start` and beeps once both are saved. Remote `moment` does the same. Read them with
-`tools/light_watch.py`, `analyze.py` and `light_flip.py`; the `.start` value plus a frame's time is the clock of the light file.
-Both keys are for development and off by default.
+F8 (`ReportKey`, a virtual key code) writes `report_<date>_<time>.zip`, then the screen recorder writes
+`moment_<time>_screen.bin` and `.start`. Remote `report save` does the same. Read them with `tools/light_watch.py`, which
+takes the zip as it is, `analyze.py` and `light_flip.py`; the `.start` value plus a frame's time is the clock of the light file.
+
+`ProblemReport=1` is the players' form of the same recorder (`docs/support.md`, "Problem reports"): 20 seconds, less detail, and a
+64x36 brightness picture of each rendered frame in place of the screen recorder. Generated frames are not in it.

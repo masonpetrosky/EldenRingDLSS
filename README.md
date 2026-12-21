@@ -213,6 +213,7 @@ documents each key.
 | `AllowProtonFG` | 0 | Wine/Proton testing only. First confirm DLSS works without frame generation. To try 2x, set this to 1 and `FrameGeneration=2`, then restart. Restore both to 0 if startup fails. GPU, driver and signature checks still apply. Untested on Linux. |
 | `RayReconstruction` | 0 | DLSS Ray Reconstruction while the game's ray tracing is on (overlay checkbox). |
 | `RtShadowRayGen` | 4 | Under Ray Reconstruction: 4 = the add-on's own AO and sun shadow rays (temporal blue noise), 3 = the same with blue noise that does not spread over frames, 0 = the game's rays (1 and 2 are development options). |
+| `ProblemReport` | 0 | 1 = keep the last 20 seconds so `ReportKey` (119 = F8) can save a zip for a bug report ([what is in it](docs/support.md#problem-reports)). Costs a little performance. After 0.4.4. |
 | `ToggleKey` | 120 | Virtual key code for the DLSS toggle (120 = F9; ignored while Alt, Ctrl or Shift is held). |
 
 `VegetationMask`, `WindPrepass`, `WindCapacity`, `FlipJitterX/Y`, `FlipMotion` and `UseDepthCopy` are development
@@ -251,6 +252,8 @@ hooks, remote control), `src/dlss.*` (NGX wrapper, SR and RR), `src/render_scale
 - `tools/ab_capture.ps1`: scripted comparison rounds with PresentMon frame-time logs; `tools/frames.py` turns the
   logs into the frame-rate columns above, and `tools/compare_crops.py` makes labeled 1:1 crop sheets like the
   comparison images.
+- `tools/light_watch.py <report.zip>`: reads a player's problem report: stutters, lights that come and go, and flashes or
+  flips in the brightness pictures with the passes that changed at that moment.
 - `tools/mem.py`: read, search and write the running game's memory from outside.
 - `tools/rdc_*.py`: RenderDoc 1.46 scripts (run with `qrenderdoc.exe --python`) to list passes, constants, bindings,
   ray tracing calls and readers of a resource in a capture.
@@ -281,6 +284,7 @@ The add-on's own code is MIT licensed (`LICENSE`). It uses:
   BSD-3-Clause or MIT, see `third_party/reshade/LICENSE.md`).
 - Dear ImGui headers (`third_party/imgui`, MIT, see `third_party/imgui/LICENSE.txt`).
 - The NVIDIA DLSS SDK, under NVIDIA's license, fetched by `tools/fetch_dlss_sdk.ps1` and not included here.
+- miniz (`third_party/miniz`, MIT, see `third_party/miniz/LICENSE`) for the zip of a problem report.
 - NVIDIA NVAPI (MIT), fetched by `tools/fetch_nvapi.ps1` and linked statically for Reflex.
 - NVIDIA Streamline (MIT), fetched by `tools/fetch_streamline.ps1`; its signed DLLs ship next to the add-on for frame
   generation (`nvngx_dlssg.dll` under NVIDIA's RTX SDKs license, Reflex under its own).

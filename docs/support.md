@@ -63,6 +63,27 @@ ReShade and loader versions, GPU and driver, output resolution and HDR state. Gi
 preset, Frame Generation, ray tracing and Ray Reconstruction settings, the nearest grace and
 a short sequence that reproduces it. If other mods are needed, include their load order.
 
+### Problem reports
+
+Versions after 0.4.4 can save what we need in one file. It helps most with things that come and go: flashes, lighting that
+flips, stutters.
+
+1. Open Home → Add-ons → Elden Ring DLSS → Problem report and tick **Record the last 20 seconds**. For a problem that
+   starts with the game, set `ProblemReport=1` in `EldenRingDLSS.ini` before launching instead.
+2. Play until you see the problem, then press **F8** within a few seconds. Windows' notification sound means it is saved.
+3. Attach the newest zip from the `reports` folder beside `EldenRingDLSS.addon64` to a GitHub issue or a Nexus bug. Say what
+   you saw, where, and what you were doing, such as turning the camera.
+4. Untick the box when you are done. Recording costs a little performance.
+
+The zip holds `report.txt` (versions, graphics card and driver, memory, settings, names of loaded DLLs), `log.txt` (the lines
+of ReShade's log that matter) and `lighting.bin` (camera position, frame times, the game's lighting passes, and a 64 × 36 grey
+brightness picture of each frame). Your Windows user name, user folder and PC name are replaced. The add-on sends
+nothing by itself. Both text files can be read before sharing. `ReportKey` changes the key.
+
+If the game crashes, there is no zip. Send the log as below.
+
+### By hand
+
 Copy `ReShade.log` from beside ReShade **before launching again**. Share just the relevant
 `[ERDLSS]`, NGX and Streamline lines around the first error. Remove account names, personal paths
 and IDs. No save file, full system report or crash dump is needed for a public post.

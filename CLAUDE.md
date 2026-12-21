@@ -22,6 +22,7 @@ Search the long documents by heading and read only the section you need.
 | --- | --- |
 | Latest release checks and what to retest | `docs/handoff.md`, down to "Historical notes" (the rest is October 2026) |
 | Player symptoms, first checks, reporting | `docs/support.md` |
+| Reading a player's report zip | `python tools/light_watch.py <report.zip>`; `docs/handoff.md`, "problem reports" |
 | TAA inputs, upscaling, wind and character motion, water, FG, particles | `docs/recon.md` (94 KB) |
 | Ray tracing, RR, our ray generation shaders, GPU profile | `docs/raytracing.md` (40 KB) |
 | Settings, limits, building, installing | `README.md` |
@@ -36,7 +37,7 @@ tracing; `water_ssr`, `object_blur`, `reflex`, `frame_generation` are what they 
 
 ```
 pwsh build.ps1 -Tests                                          # add-on plus the offline regression checks
-build/erdlss_regressions.exe --gpu third_party/dlss/bin/rel    # NGX; also --npc, --trees, --water
+build/erdlss_regressions.exe --gpu third_party/dlss/bin/rel    # NGX; also --npc, --trees, --water, --report <folder>
 build/erdlss_regressions.exe --exe "<path to eldenring.exe>"   # version-specific lookups; first step after a game update
 pwsh tools/deploy.ps1 -Target dev                              # game closed; profile eldenring-dlss-dev
 pwsh tools/remote.ps1 "<command>"                              # drive the running dev build
@@ -73,7 +74,8 @@ pwsh tools/package.ps1                                         # release zip in 
 
 ## Open
 
-1. Watch for player reports on 0.4.4 (Nexus posts, GitHub issues).
+1. Watch for player reports on 0.4.4 (Nexus posts, GitHub issues). For faults we cannot reproduce, ask for a report zip instead of
+   hunting them in long play sessions. The next release needs one short in-game check of it (`docs/handoff.md`, first section).
 2. Brief dark flashes at high frame rates: no reliable reproducer, so claim no fix (`docs/support.md`). Record suspects with
    `tools/flash_watch`; Mistwood is the next place to try.
 3. Shadows that step now and then at Summonwater Village, separate from the game's own static HDR dither grid (`docs/raytracing.md`).

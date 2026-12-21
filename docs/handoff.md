@@ -1,5 +1,20 @@
 # Elden Ring DLSS handoff
 
+## After 0.4.4 · problem reports
+
+`ProblemReport=1` or the overlay's "Problem report" keeps 20 seconds in memory and F8 writes `reports/report_<time>.zip`
+(`src/problem_report.hpp`, `light_watch.hpp`, `report_picture.hpp`; steps for players in `docs/support.md`). Read one with
+`python tools/light_watch.py report.zip --sheet frames.png`. `ProblemReport=2` is the full development form.
+
+- **Checked offline** (`erdlss_regressions --report <folder>`): names removed, the log picked, a whole report from settings to zip,
+  a planted flash found by the reader, and the picture pass on an RTX 5070 Ti.
+- **Not yet run in the game:** the compact recorder and the picture pass together. Before a release, load in once with it on: look
+  at a saved zip, its size, and the frame time with the box on and off. By estimate from a full recording, 15 seconds of
+  lighting data zip to about 1.5 MB, plus the pictures.
+- Generated frames are not in the pictures. A fault only they show needs `tools/flash_watch`.
+- **Frame Generation state.** Streamline's tagging at the TAA now restores the game's list state at once. Before, the ways out that
+  leave the draw to the game (first frame, scale changes, loading) skipped it. Found by reading; no symptom was tied to it.
+
 ## 0.4.4 · 2026-12-21
 
 The package was tested on 2026-12-21 from its own zip: offline me3 profile, save copy, ReShade 6.9.1, game 1.17.2,

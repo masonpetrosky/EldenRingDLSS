@@ -5,7 +5,7 @@
 //   flash_watch --moments <folder> <seconds> [process.exe]
 //
 // The second form keeps the last seconds in memory while the process (eldenring.exe) runs. Each time the add-on has saved
-// its own part (MomentSeconds in its ini, F8) it writes moment_<time>_screen.bin and .start, then beeps.
+// its own part (ProblemReport=2 in its ini, F8) it writes moment_<time>_screen.bin and .start, then beeps.
 //
 // Output: "FLSH", width, height, count (u32 each), then per frame: present time in seconds (f64), frames the display
 // showed since the last record (u32, above 1 means some were missed), padding (u32), width*height BGRA pixels.

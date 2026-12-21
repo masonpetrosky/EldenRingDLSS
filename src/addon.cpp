@@ -39,7 +39,9 @@
 #include "dlss_models.hpp"
 #include "frame_generation.hpp"
 #include "pre_lists.hpp"
+#include "problem_report.hpp"
 #include "render_scale.hpp"
+#include "report_picture.hpp"
 #include "rr_guides.hpp"
 #include "rt_pipeline.hpp"
 #include "skin_motion.hpp"
@@ -309,8 +311,13 @@ erdlss::Reflex g_reflex;
 // DLSS Frame Generation through Streamline (ini FrameGeneration); while Streamline runs, its Reflex replaces g_reflex.
 erdlss::FrameGeneration g_fg;
 erdlss::GpuProfiler g_profiler;  // dev remote "gpuprofile"
-erdlss::LightWatch g_light_watch;  // dev remote "lightwatch"
-int g_moment_seconds = 0, g_moment_key = VK_F8;  // ini MomentSeconds, MomentKey (development, light_watch.hpp)
+erdlss::LightWatch g_light_watch;  // problem reports, dev remote "lightwatch"
+erdlss::ReportPicture g_report_picture;
+// Ini ProblemReport: 0 off, 1 keep the last seconds for a report, 2 in full detail (development). ReportKey (F8) saves.
+std::atomic<int> g_report_mode{0};
+int g_report_key = VK_F8;
+std::mutex g_report_mutex;
+std::string g_report_state;  // for the overlay
 std::atomic<uint64_t> g_blur_frame{0};  // g_frame of the game's last motion blur (0: not seen)
 std::atomic<uint64_t> g_wind_errors{0};
 std::atomic<uint64_t> g_wind_resolves{0};
@@ -746,8 +753,8 @@ void LoadConfig() {
   g_rr_preset = dlss_models::RrSetting(ReadInt(L"RayReconstructionPreset", 0));
   g_config.render_scale = std::clamp(ReadFloat(L"RenderScale", 1.0f), kMinRenderScale, 1.0f);
   g_config.toggle_key = ReadInt(L"ToggleKey", VK_F9);
-  g_moment_seconds = std::clamp(ReadInt(L"MomentSeconds", 0), 0, 60);
-  g_moment_key = ReadInt(L"MomentKey", VK_F8);
+  g_report_mode = std::clamp(ReadInt(L"ProblemReport", 0), 0, 2);
+  g_report_key = ReadInt(L"ReportKey", VK_F8);
   g_config.game_sharpening = ReadInt(L"GameSharpening", 0) != 0;
   g_config.sharpen_strength = ReadFloat(L"SharpenStrength", 0.25f);
   g_config.game_exposure = ReadInt(L"GameExposure", 1) != 0;
@@ -788,6 +795,8 @@ void SaveConfig() {
   WriteInt(L"RayReconstructionPreset", g_rr_preset.load());
   WriteFloat(L"RenderScale", g_config.render_scale);
   WriteInt(L"ToggleKey", g_config.toggle_key);
+  WriteInt(L"ProblemReport", g_report_mode);
+  WriteInt(L"ReportKey", g_report_key);
   WriteInt(L"GameSharpening", g_config.game_sharpening);
   WriteFloat(L"SharpenStrength", g_config.sharpen_strength);
   WriteInt(L"GameExposure", g_config.game_exposure);
@@ -1575,7 +1584,8 @@ bool ReadBoundConstants(command_list* cmd_list, shader_stage stage, uint32_t reg
   return true;
 }
 
-// Dev remote "lightwatch": notes a named draw or dispatch, for lighting passes with the constants bound to it.
+// Problem reports and dev remote "lightwatch": notes a named draw or dispatch, for lighting passes with the constants
+// bound to it.
 void WatchLight(command_list* cmd_list, CmdData& data, bool compute, uint32_t count, uint32_t instances) {
   if (!g_light_watch.active()) return;
   erdlss::LightDraw draw;
@@ -1584,16 +1594,21 @@ void WatchLight(command_list* cmd_list, CmdData& data, bool compute, uint32_t co
   draw.frame = g_frame.load();
   draw.count = count;
   draw.instances = instances;
-  if (erdlss::LightWatch::IsLight(draw.name)) {
+  const bool compact = g_light_watch.compact();
+  if (compact ? erdlss::LightWatch::CompactBytes(draw.name, 1) != 0 || erdlss::LightWatch::CompactBytes(draw.name, 3) != 0
+              : erdlss::LightWatch::IsLight(draw.name)) {
     device* const dev = cmd_list->get_device();
     if (!compute)
       for (uint32_t reg = 0; reg < std::size(draw.textures); ++reg)
         draw.textures[reg] = BoundResource(cmd_list, shader_stage::pixel, reg).handle;
     for (uint8_t reg = 0; reg < 14; ++reg) {
+      const uint32_t most =
+          compact ? erdlss::LightWatch::CompactBytes(draw.name, reg) : erdlss::LightWatch::kConstantBytes;
+      if (most == 0) continue;
       buffer_range range = {};
       int at = 0;
       if (!BoundConstantRange(cmd_list, compute ? shader_stage::compute : shader_stage::pixel, reg, &range, at)) continue;
-      const uint64_t size = (std::min<uint64_t>)(range.size, erdlss::LightWatch::kConstantBytes) & ~uint64_t{3};
+      const uint64_t size = (std::min<uint64_t>)(range.size, most) & ~uint64_t{3};
       void* mapped = nullptr;
       if (size == 0 || !dev->map_buffer_region(range.buffer, range.offset, size, map_access::read_only, &mapped))
         continue;
@@ -1634,24 +1649,74 @@ double QpcSeconds() {
   return static_cast<double>(now.QuadPart) / static_cast<double>(frequency.QuadPart);
 }
 
-// Writes the last seconds the light watch holds, on a thread of its own, then tells the screen recorder
-// (flash_watch --moments) to do the same; that one beeps when both are saved.
-void SaveMoment() {
-  std::vector<erdlss::LightWatch::Part> parts = g_light_watch.RingParts();
+std::atomic<bool> g_report_wanted{false};  // saved at the next present
+
+void SetReportState(const std::string& state) {
+  std::lock_guard lock(g_report_mutex);
+  g_report_state = state;
+}
+
+// 0 off, 1 the players' compact 20 seconds, 2 everything for 30 (light_watch.hpp).
+void SetReportMode(int mode) {
+  g_report_mode = std::clamp(mode, 0, 2);
+  if (g_report_mode == 0)
+    g_light_watch.Stop();
+  else
+    g_light_watch.StartRing(g_report_mode == 2 ? 30 : 20, g_report_mode == 1);
+  SetReportState("");
+}
+
+// Right after DLSS wrote g_output, before RestoreState.
+void PictureForReport(ID3D12GraphicsCommandList* native) {
+  if (g_report_mode == 0 || !g_light_watch.active()) return;
+  erdlss::Marker(native, L"ERDLSS report picture");
+  g_report_picture.Record(native, reinterpret_cast<ID3D12Resource*>(g_output.handle), g_frame.load());
+}
+
+std::string ReportText();
+
+// Writes the last seconds as a zip for a bug report, on a thread of its own, then tells the development screen recorder
+// (flash_watch --moments) to do the same. Windows' notification sound says it is saved.
+void SaveReport() {
+  static std::atomic<bool> busy{false};
+  if (busy.exchange(true)) return;
   SYSTEMTIME t;
   GetLocalTime(&t);
-  wchar_t name[48];
-  std::swprintf(name, 48, L"moment_%02u%02u%02u_light.bin", t.wHour, t.wMinute, t.wSecond);
-  std::thread([parts = std::move(parts), path = g_addon_dir / L"shots" / name] {
-    if (!erdlss::LightWatch::WriteParts(path, parts)) {
-      Log(reshade::log::level::warning, "Moment: nothing saved.");
-      return;
+  wchar_t name[64];
+  std::swprintf(name, 64, L"report_%04u%02u%02u_%02u%02u%02u.zip", t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond);
+  SetReportState("Saving...");
+  std::thread([parts = g_light_watch.RingParts(), text = ReportText(), path = g_addon_dir / L"reports" / name] {
+    namespace report = erdlss::report;
+    bool ok = false;
+    try {
+      const std::vector<report::Secret> secrets = report::Secrets();
+      const auto entry = [&](const char* file, const std::string& body) {
+        const std::string clean = report::Scrub(body, secrets);
+        return report::Entry{file, {clean.begin(), clean.end()}};
+      };
+      std::ifstream ini(g_ini_path);
+      std::stringstream settings;
+      settings << ini.rdbuf();
+      // ReShade writes its log beside itself, which in the supported setup is beside the add-on.
+      std::ifstream log(g_addon_dir / L"ReShade.log");
+      if (!log) log = std::ifstream(report::ModulePath(reshade::internal::get_reshade_module_handle()).parent_path() / L"ReShade.log");
+      std::vector<report::Entry> entries = {
+          entry("report.txt", text + "Loaded files: " + report::LoadedFiles() + "\n\nSettings\n" + settings.str()),
+          entry("log.txt", log ? report::PickLog(log) : "ReShade.log was not found.\n")};
+      if (!parts.empty()) entries.push_back({"lighting.bin", erdlss::LightWatch::Join(parts)});
+      ok = report::WriteZip(path, entries);
+    } catch (const std::exception&) {  // out of memory or a file system error
     }
-    Log(reshade::log::level::info, "Moment: saved " + std::to_string(parts.size() - 1) + " frames.");
+    const std::string where = "reports\\" + report::Utf8(path.filename().wstring());
+    SetReportState(ok ? "Saved " + where + " next to EldenRingDLSS.addon64." : "The report could not be saved.");
+    Log(ok ? reshade::log::level::info : reshade::log::level::warning,
+        ok ? "Problem report saved: " + where : "The problem report could not be saved.");
     if (const HANDLE event = OpenEventW(EVENT_MODIFY_STATE, FALSE, L"Local\\ERDLSS_Moment")) {
       SetEvent(event);
       CloseHandle(event);
     }
+    MessageBeep(ok ? MB_OK : MB_ICONHAND);
+    busy = false;
   }).detach();
 }
 
@@ -2137,7 +2202,11 @@ bool ReplaceTaa(command_list* cmd_list, CmdData& data, const float screen[2]) {
   float jitter_x = g_config.flip_jitter_x ? -scene_x : scene_x;
   float jitter_y = g_config.flip_jitter_y ? -scene_y : scene_y;
   CheckJitter(scene_x, scene_y, &jitter_x, &jitter_y);
-  if (g_fg.attached()) TagFrameGeneration(cmd_list, depth, motion, scene, height, in_width, in_height, jitter_x, jitter_y);
+  if (g_fg.attached()) {
+    TagFrameGeneration(cmd_list, depth, motion, scene, height, in_width, in_height, jitter_x, jitter_y);
+    // Streamline records into the list. Below, several ways out leave this draw to the game.
+    RestoreState(cmd_list, data);
+  }
   if (!DlssEnabled() || !g_nvidia_ready) return false;
 
   std::lock_guard lock(g_dlss_mutex);
@@ -2276,6 +2345,7 @@ bool ReplaceTaa(command_list* cmd_list, CmdData& data, const float screen[2]) {
   in.frame_time_ms = g_frame_time_ms.load();
   erdlss::Marker(native, L"ERDLSS DLSS");
   const bool ok = g_dlss.Evaluate(native, in);
+  if (ok) PictureForReport(native);
   if (in.responsivity != nullptr)
     cmd_list->barrier(g_foliage.hint, resource_usage::shader_resource, resource_usage::unordered_access);
   if (masked) cmd_list->barrier(g_mask, resource_usage::shader_resource, resource_usage::unordered_access);
@@ -2406,6 +2476,7 @@ void FinishUpscale(command_list* cmd_list, CmdData& data) {
   dl.frame_time_ms = g_frame_time_ms.load();
   erdlss::Marker(native, L"ERDLSS DLSS");
   const bool ok = g_dlss.Evaluate(native, dl);
+  if (ok) PictureForReport(native);
   RestoreState(cmd_list, data);
   if (!ok) {
     if (g_dlss.descriptor_failed()) {
@@ -2660,6 +2731,7 @@ void OnDestroyDevice(device* dev) {
     g_rt_ao_copy = {0};
     g_rt_ao_copy_frame = 0;
   }
+  g_report_picture.Shutdown();
   DestroyMask(dev);
   if (g_mask_pipeline != 0) dev->destroy_pipeline(g_mask_pipeline);
   if (g_mask_layout != 0) dev->destroy_pipeline_layout(g_mask_layout);
@@ -3218,7 +3290,7 @@ void OnInitPipeline(device* dev, pipeline_layout layout, uint32_t count, const p
   g_pipelines[p.handle] = pass;
 }
 
-// While moments are kept: the time the driver takes for each pipeline (between these two events, on one thread), and
+// While a problem report is kept: the time the driver takes for each pipeline (between these two events, on one thread), and
 // what OnInitPipeline adds with the add-on's own copies.
 thread_local double t_pipeline_start = 0;
 
@@ -5953,6 +6025,31 @@ bool GamePresent(command_queue* queue, swapchain* sc) {
   return dev && queue && queue->get_device() == dev && sc && sc->get_device() == dev;
 }
 
+// The state a bug report needs, in words. Runs on the presenting thread.
+std::string ReportText() {
+  namespace report = erdlss::report;
+  std::ostringstream out;
+  out << "Elden Ring DLSS problem report\n\nAdd-on: " << ERDLSS_VERSION
+      << "\nGame: " << report::FileVersion(report::ModulePath(nullptr))
+      << "\nReShade: " << report::FileVersion(report::ModulePath(reshade::internal::get_reshade_module_handle())) << "\n";
+  if (device* const dev = g_device.load())
+    out << report::System(reinterpret_cast<ID3D12Device*>(dev->get_native())->GetAdapterLuid());
+  out << "Output: " << g_render_width << "x" << g_render_height << ", scene rendered at " << g_input_width << "x"
+      << g_input_height << ", " << ColorSpaceName(g_output_space) << "\n";
+  out << "DLSS: " << (DlssEnabled() ? "on" : "off") << (g_dlss_paused ? " (paused)" : "") << ", " << DlssStatus() << "\n";
+  out << "Ray Reconstruction: " << (g_rr_active ? "running" : "not running") << "; the game's ray tracing: "
+      << (RayTracingActive() ? "on" : "off") << "\n";
+  out << "Frame Generation: " << g_fg.status() << "\n";
+  out << "Frames: " << g_frame << " shown by the game, " << g_dlss_frames << " by DLSS, " << g_failures << " failed; last frame "
+      << g_frame_time_ms << " ms\n";
+  {
+    std::lock_guard lock(g_info_mutex);
+    out << g_taa_info << "\n";
+  }
+  out << "Recorder: " << g_light_watch.Status() << (g_report_picture.failed() ? "; no brightness pictures" : "") << "\n";
+  return out.str();
+}
+
 void OnPresent(command_queue* queue, swapchain* sc, const rect*, const rect*, uint32_t, const rect*) {
   if (!GamePresent(queue, sc)) return;
   const uint64_t frame = ++g_frame;
@@ -5984,6 +6081,9 @@ void OnPresent(command_queue* queue, swapchain* sc, const rect*, const rect*, ui
       values[3] = g_scene.exposure;
       values[4] = g_scene.pre_exposure;
     }
+    g_report_picture.Collect(frame, [](uint64_t at, const uint8_t* tiles) {
+      g_light_watch.Picture(at, tiles, erdlss::ReportPicture::kWidth, erdlss::ReportPicture::kHeight);
+    });
     g_light_watch.EndFrame(frame, static_cast<double>(now.QuadPart) / frequency.QuadPart, values);
   }
   // Not with Alt, Ctrl or Shift held: Alt+F9 is the NVIDIA App's record shortcut.
@@ -5994,11 +6094,12 @@ void OnPresent(command_queue* queue, swapchain* sc, const rect*, const rect*, ui
     SaveConfig();
     Log(reshade::log::level::info, DlssEnabled() ? "DLSS on." : "DLSS off (game TAA).");
   }
-  if (g_moment_seconds > 0 && KeyPressed(g_moment_key) && !modifier) {
+  if (g_report_mode != 0 && KeyPressed(g_report_key) && !modifier) {
     DWORD process = 0;
     GetWindowThreadProcessId(GetForegroundWindow(), &process);
-    if (process == GetCurrentProcessId()) SaveMoment();
+    if (process == GetCurrentProcessId()) g_report_wanted = true;
   }
+  if (g_report_wanted.exchange(false)) SaveReport();
 
   if (g_recreate.exchange(false) && g_nvidia_ready) {
     g_rr_active = false;
@@ -6421,9 +6522,12 @@ void OnReshadePresent(effect_runtime* runtime) {
                   static_cast<unsigned long long>(g_rt_edit_fail[5].load()),
                   static_cast<unsigned long long>(g_rt_edit_fail[6].load()));
     result = text;
-  } else if (command == "moment") {  // what MomentKey does; needs MomentSeconds in the ini
-    SaveMoment();
-    result = g_light_watch.Status();
+  } else if (command == "report") {  // "report [0-2]" sets ProblemReport for this run; "report save" does what F8 does
+    if (arg == "save")
+      g_report_wanted = true;
+    else if (!arg.empty())
+      SetReportMode(std::atoi(arg.c_str()));
+    result = "mode " + std::to_string(g_report_mode) + ": " + g_light_watch.Status();
   } else if (command == "lightwatch") {  // "lightwatch <name>" records until "lightwatch stop"; alone it reports
     if (arg == "stop")
       result = g_light_watch.Stop();
@@ -6858,6 +6962,22 @@ void OnOverlay(effect_runtime* runtime) {
                 g_scene.exposure);
   }
 
+  if (ImGui::CollapsingHeader("Problem report")) {
+    bool keep = g_report_mode != 0;
+    if (ImGui::Checkbox("Record the last 20 seconds for a problem report", &keep)) {
+      SetReportMode(keep ? 1 : 0);
+      SaveConfig();
+    }
+    ImGui::TextWrapped("Leave this on while you play. Right after you see the problem, press %s or the button below: it writes "
+                       "one zip file to attach to a bug report. The zip holds versions, settings, log lines, lighting data and "
+                       "a tiny grey brightness picture of each frame. Your Windows user name is taken out. Nothing is sent "
+                       "anywhere. Turn it off when you are done: it costs a little performance.",
+                       g_report_key == VK_F8 ? "F8" : ("key " + std::to_string(g_report_key)).c_str());
+    if (keep && ImGui::Button("Save a report now")) g_report_wanted = true;
+    std::lock_guard lock(g_report_mutex);
+    if (!g_report_state.empty()) ImGui::TextWrapped("%s", g_report_state.c_str());
+  }
+
   if (ImGui::CollapsingHeader("Developer")) {
     bool changed = ImGui::Checkbox("Flip jitter X", &g_config.flip_jitter_x);
     changed |= ImGui::Checkbox("Flip jitter Y", &g_config.flip_jitter_y);
@@ -6916,8 +7036,8 @@ BOOL APIENTRY DllMain(HMODULE module, DWORD reason, LPVOID) {
       reshade::register_event<reshade::addon_event::close_command_list>(OnCloseCommandList);
       reshade::register_event<reshade::addon_event::bind_render_targets_and_depth_stencil>(OnBindRenderTargets);
       reshade::register_event<reshade::addon_event::create_sampler>(OnCreateSampler);
-      if (g_moment_seconds > 0) {
-        g_light_watch.StartRing(g_moment_seconds);
+      if (g_report_mode != 0) {
+        SetReportMode(g_report_mode);
         reshade::register_event<reshade::addon_event::create_pipeline>(OnCreatePipeline);
         reshade::register_event<reshade::addon_event::init_pipeline>(OnInitPipelineTimed);
       } else {

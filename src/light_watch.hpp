@@ -4,21 +4,25 @@
 // constants are read when the draw is recorded and again when its command list is submitted, so values overwritten in
 // between show. A light missing from a frame was left out by the game; the same lights with other values were not.
 // tools/light_watch.py reads the file.
-// With MomentSeconds in the ini it instead keeps the last seconds in memory, and MomentKey (F8) writes them: for
-// flashes too rare to record on purpose (tools/flash_watch/README.md). Both also hold every pipeline the game creates,
-// with the time the driver took and the time the add-on's own copies took.
+// With ProblemReport in the ini or the overlay it instead keeps the last seconds in memory, for a problem report
+// (problem_report.hpp). 1 is the players' compact form: the constants that place and colour a light or an environment-map
+// zone, only counts for every other pass, and a brightness picture of each frame (report_picture.hpp). 2 keeps everything
+// (tools/flash_watch/README.md). All forms also hold every pipeline the game creates, with the time the driver took and
+// the time the add-on's own copies took.
 // SPDX-License-Identifier: MIT
 
 #pragma once
 
 #include <windows.h>
 
+#include <algorithm>
 #include <atomic>
 #include <cstdint>
 #include <cstring>
 #include <deque>
 #include <filesystem>
 #include <fstream>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -56,7 +60,16 @@ class LightWatch {
     return name.find("Light") != std::string_view::npos || name.find("EnvMap") != std::string_view::npos;
   }
 
+  // How many bytes of a pass's constant buffer the compact form keeps. In recordings of 1.17.2, b1 holds a light (position,
+  // colour) and b3 a zone's box; the other registers mostly keep what earlier passes left bound.
+  static uint32_t CompactBytes(std::string_view name, uint32_t reg) {
+    if (name.find("LightAcc") != std::string_view::npos || name.find("LocalLight") != std::string_view::npos)
+      return reg == 1 ? 208 : 0;
+    return reg == 3 && name.find("EnvMapRegion[") != std::string_view::npos ? 64 : 0;
+  }
+
   bool active() const { return active_.load(std::memory_order_relaxed); }
+  bool compact() const { return compact_.load(std::memory_order_relaxed); }
 
   bool Start(const std::filesystem::path& path) {
     std::lock_guard lock(mutex_);
@@ -72,11 +85,12 @@ class LightWatch {
   }
 
   // Keeps the last `seconds` in memory instead of writing a file.
-  void StartRing(double seconds) {
+  void StartRing(double seconds, bool compact = false) {
     std::lock_guard lock(mutex_);
     Close();
     Reset();
     ring_seconds_ = seconds;
+    compact_ = compact;
     active_ = seconds > 0;
   }
 
@@ -91,6 +105,16 @@ class LightWatch {
     std::vector<Part> parts{std::make_shared<const std::vector<uint8_t>>(std::move(head))};
     for (const auto& [time, part] : ring_) parts.push_back(part);
     return parts;
+  }
+
+  // The parts as one file in memory.
+  static std::vector<uint8_t> Join(const std::vector<Part>& parts) {
+    size_t size = 0;
+    for (const Part& p : parts) size += p->size();
+    std::vector<uint8_t> out;
+    out.reserve(size);
+    for (const Part& p : parts) out.insert(out.end(), p->begin(), p->end());
+    return out;
   }
 
   static bool WriteParts(const std::filesystem::path& path, const std::vector<Part>& parts) {
@@ -116,6 +140,17 @@ class LightWatch {
     Put(own_ms);
   }
 
+  // A brightness picture of an earlier frame.
+  void Picture(uint64_t frame, const uint8_t* tiles, uint16_t width, uint16_t height) {
+    std::lock_guard lock(mutex_);
+    if (!active_) return;
+    Put('V');
+    Put(frame);
+    Put(width);
+    Put(height);
+    Bytes(tiles, static_cast<size_t>(width) * height);
+  }
+
   std::string Stop() {
     std::lock_guard lock(mutex_);
     Close();
@@ -131,9 +166,16 @@ class LightWatch {
   void Submit(const std::vector<LightDraw>& draws, uint64_t frame) {
     std::lock_guard lock(mutex_);
     if (!active_) return;
-    Put('S');  // the list's border; the draws after it are the list's
+    if (!compact_) Put('S');  // the list's border; the draws after it are the list's
     for (const LightDraw& d : draws) {
       const uint32_t id = NameId(d.name);
+      if (compact_ && d.constants.empty()) {
+        auto& [count, instances] = counts_[id];
+        ++count;
+        instances += (std::max)(d.instances, 1u);
+        ++draws_;
+        continue;
+      }
       Put('D');
       Put(id);
       Put(static_cast<uint32_t>(frame - d.frame));
@@ -161,6 +203,13 @@ class LightWatch {
   void EndFrame(uint64_t frame, double qpc_seconds, const float (&values)[5]) {
     std::lock_guard lock(mutex_);
     if (!active_) return;
+    for (const auto& [id, n] : counts_) {
+      Put('C');
+      Put(id);
+      Put(n.first);
+      Put(n.second);
+    }
+    counts_.clear();
     Put('F');
     Put(frame);
     Put(qpc_seconds);
@@ -205,7 +254,7 @@ class LightWatch {
     Put(static_cast<uint32_t>(name.size()));
     Bytes(name.data(), name.size());
   }
-  static std::vector<uint8_t> Mark() { return {'L', 'W', 'T', '3'}; }
+  static std::vector<uint8_t> Mark() { return {'L', 'W', 'T', '4'}; }
   void Reset() {
     names_.clear();
     written_ = frames_ = draws_ = changed_ = 0;
@@ -218,6 +267,8 @@ class LightWatch {
     ring_.clear();
     ring_bytes_ = 0;
     ring_seconds_ = 0;
+    compact_ = false;
+    counts_.clear();
   }
   std::string StatusLocked() const {
     return std::string(active_ ? "recording" : "stopped") + ", " + std::to_string(frames_) + " frames, " +
@@ -227,7 +278,7 @@ class LightWatch {
   }
 
   std::mutex mutex_;
-  std::atomic<bool> active_{false};
+  std::atomic<bool> active_{false}, compact_{false};
   std::ofstream file_;
   std::vector<uint8_t> pending_;
   std::unordered_map<std::string, uint32_t> names_;
@@ -235,6 +286,7 @@ class LightWatch {
   double ring_seconds_ = 0;  // above 0: kept in memory
   std::deque<std::pair<double, Part>> ring_;
   uint64_t ring_bytes_ = 0;
+  std::map<uint32_t, std::pair<uint32_t, uint32_t>> counts_;  // compact: draws and instances of this frame
 };
 
 }  // namespace erdlss
