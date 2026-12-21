@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.4.4 (not released yet)
+## 0.4.4 (2026-12-21)
 
 - From 0.4.3, replace only `EldenRingDLSS.addon64`. The NVIDIA files and ReShade 6.9.1 stay the same. Keep your INI files.
 - Remove old development commands from the add-on, including one that could end the game.

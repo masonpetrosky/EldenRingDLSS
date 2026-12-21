@@ -1,11 +1,10 @@
 # Elden Ring DLSS handoff
 
-## 0.4.4 · packaged and tested, not released
+## 0.4.4 · 2026-12-21
 
 The package was tested on 2026-12-21 from its own zip: offline me3 profile, save copy, ReShade 6.9.1, game 1.17.2,
 RTX 5070 Ti. SHA-256 of `EldenRingDLSS-0.4.4.zip`: 1d72cb7a59caafa5179283077448f9f394fed7cb890e1c648c43246a314d22f2.
-Release that file, or repeat the checks after a rebuild. The project README and support guide still name 0.4.3; change
-them with the release.
+That file is the release. Repeat the checks after a rebuild.
 
 - **SR, 4K, RT off.** Six scales from 0.33 to 0.85, then 1.00. NGX reported the requested model for E, J, K, L and M. Auto gave K at
   58% and above, M at 50% and L at 33% on this card. An unknown preset falls back to Auto. F9 saves both ways.

@@ -1,6 +1,9 @@
 # Elden Ring DLSS player support
 
-## Updating to 0.4.3
+## Updating to 0.4.4
+
+From 0.4.3, close the game, back up your profile and replace only `EldenRingDLSS.addon64`. The NVIDIA
+files and ReShade 6.9.1 stay the same. The rest of this section is for older versions.
 
 Use [ReShade 6.9.1 with full add-on support](https://reshade.me/). Avoid 6.9.0.
 [ReShade 6.9.1](https://reshade.me/releases/10394-6-9) rolls back a D3D12 sampler change linked to
@@ -23,7 +26,7 @@ older add-on, Ray Reconstruction could run while custom rays were missing.
 | Symptom | First check |
 | --- | --- |
 | Crash or hang at launch | Try the supplied offline profile with only the supplied files and one full add-on ReShade. If it still fails, close the game, move only `EldenRingDLSS.addon64` out of the folder and try the same profile again. Save the log after each attempt. Check for a second loader in the game folder before combining mod packs. |
-| Rain confined to a corner or a zoom when resting | Test 0.4.3 in rain or rest at a Site of Grace at the same scale. If another effect is clipped, name the area, effect and camera direction. |
+| Rain confined to a corner or a zoom when resting | Test 0.4.3 or later in rain or rest at a Site of Grace at the same scale. If another effect is clipped, name the area, effect and camera direction. |
 | DLSS switches off at 80% or 85% | Update, check Enabled, then select the scale again. The overlay should say Quality and show the requested render dimensions. At 100% it should say DLAA. |
 | Shimmer with Ray Reconstruction | Keep tree motion vectors on. RR foliage stability defaults to 1.00 for preset F. Try a lower value if branches look soft or leave trails. 0 disables the hint. |
 | Distant tree shimmer | Keep `WindTrees=1` and try `WindTreeDistance=50` in the overlay or INI. This fades out tree wind motion between 37.5 and 50 metres. Camera motion stays active. Set the distance to 0 to restore unlimited range. `WindTrees=0` disables tree wind motion at every distance. |

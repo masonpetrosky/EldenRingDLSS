@@ -1,8 +1,9 @@
 # Elden Ring DLSS
 
-**Updating to 0.4.3?** Use [ReShade 6.9.1 with full add-on support](https://reshade.me/).
-Replace `EldenRingDLSS.addon64`, `nvngx_dlss.dll` and `nvngx_dlssd.dll` together. Keep your INI files.
-On 6.8 or 6.9.0, also replace `ReShade64.asi` with the full add-on build of 6.9.1.
+**Updating to 0.4.4?** From 0.4.3, replace only `EldenRingDLSS.addon64` and keep your INI files.
+From 0.4.1 or 0.4.2, replace `EldenRingDLSS.addon64`, `nvngx_dlss.dll` and `nvngx_dlssd.dll` together.
+Use [ReShade 6.9.1 with full add-on support](https://reshade.me/). On 6.8 or 6.9.0, also replace
+`ReShade64.asi` with the full add-on build of 6.9.1.
 [Upgrade help and known issues](docs/support.md) · [Changelog](CHANGELOG.md)
 
 A [ReShade](https://reshade.me) 6.9.1 add-on that replaces ELDEN RING's temporal anti-aliasing with NVIDIA DLSS on

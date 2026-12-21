@@ -9,10 +9,10 @@ docs below. This repository is public, so per-machine notes, player reports and 
 - A ReShade add-on (D3D12, C++) loaded offline through me3. It replaces Elden Ring's TAA with DLSS or Ray
   Reconstruction (RR), and adds motion vectors for foliage, trees and characters, native-size water reflections, our own
   shadow and AO rays, Reflex and optional Frame Generation (FG).
-- Released: **0.4.3** (2026-12-20, tag `v0.4.3` at 8e02240) on GitHub and Nexus 11315. Needs ReShade 6.9.1 with full
+- Released: **0.4.4** (2026-12-21, tag `v0.4.4`) on GitHub and Nexus 11315. Needs ReShade 6.9.1 with full
   add-on support (API 21); ships DLSS 310.9.16. Tested on game 1.17.2 (`eldenring.exe` 2.7.2.0).
-- Ready but not released: **0.4.4** (separate SR and RR model selection, the FG UI option, old development commands
-  removed). The zip passed its in-game test on 2026-12-21 (`docs/handoff.md`, first section).
+- 0.4.4 added separate SR and RR model selection and the FG UI option, and removed old development commands. What its zip
+  passed in the game, and what was not covered: `docs/handoff.md`, first section.
 
 ## Where to look
 
@@ -73,7 +73,7 @@ pwsh tools/package.ps1                                         # release zip in 
 
 ## Open
 
-1. Release 0.4.4 (needs the owner's OK): the tested zip, the README and support guide's version lines, the changelog date.
+1. Watch for player reports on 0.4.4 (Nexus posts, GitHub issues).
 2. Brief dark flashes at high frame rates: no reliable reproducer, so claim no fix (`docs/support.md`). Record suspects with
    `tools/flash_watch`; Mistwood is the next place to try.
 3. Shadows that step now and then at Summonwater Village, separate from the game's own static HDR dither grid (`docs/raytracing.md`).
