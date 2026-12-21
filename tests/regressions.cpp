@@ -67,8 +67,37 @@ void CheckWeatherParticles() {
   }
 }
 
-void CheckModelSelection() {
-  using namespace dlss_models;
+// Writes a recording with a light missing for 5 frames and a constant overwritten once (tools/light_watch.py reads it).
+void CheckLightWatch(const fs::path& path) {
+  using erdlss::LightWatch;
+  Check(LightWatch::IsLight("GXLightAcc_DPointLight") && !LightWatch::IsLight("GXSimple_BlendUI"), "tell lighting passes");
+  LightWatch watch;
+  const erdlss::LightDraw early{"GXLightAcc_DPointLight", 0, 36, 1, {}};
+  watch.Submit({early}, 0);  // before the start: ignored
+  Check(watch.Start(path) && watch.active(), "start a light recording");
+  for (uint64_t frame = 0; frame < 200; ++frame) {
+    std::vector<erdlss::LightDraw> draws;
+    for (uint32_t light = 0; light < 4; ++light) {
+      if (light == 2 && frame >= 100 && frame < 105) continue;
+      erdlss::LightConstants c;
+      c.reg = 4;
+      c.recorded.assign(64, static_cast<uint8_t>(light + 1));
+      c.submitted = c.recorded;
+      if (light == 1 && frame == 150) c.submitted[8] = 99;
+      draws.push_back({"GXLightAcc_DPointLight", frame, 36, 1, {c}});
+    }
+    draws.push_back({"ToneMap_Test", frame, 3, 1, {}});
+    watch.Submit(draws, frame);
+    watch.EndFrame(frame, 1000.0 + frame / 100.0, {1, 2, 3, 4, 5});
+  }
+  const std::string status = watch.Stop();
+  Check(!watch.active() && status.rfind("stopped, 200 frames, 995 passes, 1 constants changed", 0) == 0, status.c_str());
+  std::ifstream in(path, std::ios::binary);
+  char magic[4] = {};
+  Check(in.read(magic, 4) && std::string_view(magic, 4) == "LWT1", "the recording must start with its mark");
+}
+
+void CheckModelSelection() {  using namespace dlss_models;
   for (auto name : {L"NVIDIA GeForce RTX 2060 SUPER", L"NVIDIA GeForce RTX 3080 Ti Laptop GPU", L"rtx 3060",
                     L"NVIDIA RTX A4000", L"NVIDIA RTX A500 Laptop GPU", L"NVIDIA TITAN RTX", L"Quadro RTX 6000"})
     Check(PreferK(0x10de, name), "prefer SR K on older RTX adapters");
@@ -984,13 +1013,14 @@ int wmain(int argc, wchar_t** argv) {
     CheckScaleTransitions();
     CheckLiveBlur();
     if (argc == 3 && std::wstring_view(argv[1]) == L"--gpu") CheckGpuWrappers(fs::absolute(argv[2]).wstring());
+    else if (argc == 3 && std::wstring_view(argv[1]) == L"--light") CheckLightWatch(fs::absolute(argv[2]));
     else if (argc == 2 && std::wstring_view(argv[1]) == L"--water") CheckWaterSsr();
     else if (argc == 2 && std::wstring_view(argv[1]) == L"--npc") CheckSkinMotion();
     else if (argc == 2 && std::wstring_view(argv[1]) == L"--trees") CheckTreeWind();
     else if (argc == 3 && std::wstring_view(argv[1]) == L"--exe") CheckGameExe(fs::absolute(argv[2]).wstring());
     else if (argc != 1)
       throw std::runtime_error(
-          "usage: erdlss_regressions [--gpu <SDK DLL directory> | --water | --npc | --trees | --exe <eldenring.exe>]");
+          "usage: erdlss_regressions [--gpu <SDK DLL directory> | --light <file> | --water | --npc | --trees | --exe <eldenring.exe>]");
     std::printf("PASS: %d regression checks\n", checks);
     return 0;
   } catch (const std::exception& error) {

@@ -75,6 +75,7 @@ int main(int argc, char** argv) {
   QueryPerformanceFrequency(&frequency);
   QueryPerformanceCounter(&now);
   const double start = static_cast<double>(now.QuadPart) / frequency.QuadPart;
+  std::printf("start %.6f\n", start);  // the clock of the add-on's "lightwatch"
   const auto elapsed = [&] {
     QueryPerformanceCounter(&now);
     return static_cast<double>(now.QuadPart) / frequency.QuadPart - start;

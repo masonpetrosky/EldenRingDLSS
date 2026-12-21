@@ -1,0 +1,159 @@
+// Development recorder (dev remote "lightwatch <name>|stop"): for light that drops out of a part of the scene for a few
+// frames. Writes shots/lightwatch_<name>.bin: for every frame its time and camera, and in submission order each named
+// pass (draws and dispatches of pipelines with a shader name), with the constants the lighting passes were bound to. The
+// constants are read when the draw is recorded and again when its command list is submitted, so values overwritten in
+// between show. A light missing from a frame was left out by the game; the same lights with other values were not.
+// tools/light_watch.py reads the file.
+// SPDX-License-Identifier: MIT
+
+#pragma once
+
+#include <windows.h>
+
+#include <atomic>
+#include <cstdint>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <mutex>
+#include <string>
+#include <string_view>
+#include <unordered_map>
+#include <vector>
+
+namespace erdlss {
+
+// The constants bound to one register of a lighting draw.
+struct LightConstants {
+  uint64_t buffer = 0, offset = 0;
+  uint8_t reg = 0;
+  std::vector<uint8_t> recorded, submitted;  // submitted: empty when it could not be read again
+};
+
+// One named draw or dispatch, kept with its command list until that is submitted.
+struct LightDraw {
+  std::string name;
+  uint64_t frame = 0;  // when it was recorded
+  uint32_t count = 0, instances = 0;
+  std::vector<LightConstants> constants;
+};
+
+class LightWatch {
+ public:
+  static constexpr uint32_t kConstantBytes = 256;       // of each buffer
+  static constexpr uint64_t kMaxBytes = 2ull << 30;     // the recording ends there
+
+  static bool IsLight(std::string_view name) { return name.find("Light") != std::string_view::npos; }
+
+  bool active() const { return active_.load(std::memory_order_relaxed); }
+
+  bool Start(const std::filesystem::path& path) {
+    std::lock_guard lock(mutex_);
+    Close();
+    std::error_code ec;
+    std::filesystem::create_directories(path.parent_path(), ec);
+    file_.open(path, std::ios::binary | std::ios::trunc);
+    if (!file_) return false;
+    names_.clear();
+    pending_.assign({'L', 'W', 'T', '1'});
+    written_ = frames_ = draws_ = changed_ = 0;
+    active_ = true;
+    return true;
+  }
+
+  std::string Stop() {
+    std::lock_guard lock(mutex_);
+    Close();
+    return StatusLocked();
+  }
+
+  std::string Status() {
+    std::lock_guard lock(mutex_);
+    return StatusLocked();
+  }
+
+  // A command list was submitted: its draws, with `submitted` filled in.
+  void Submit(const std::vector<LightDraw>& draws, uint64_t frame) {
+    std::lock_guard lock(mutex_);
+    if (!active_) return;
+    Put('S');  // the list's border; the draws after it are the list's
+    for (const LightDraw& d : draws) {
+      const uint32_t id = NameId(d.name);
+      Put('D');
+      Put(id);
+      Put(static_cast<uint32_t>(frame - d.frame));
+      Put(d.count);
+      Put(d.instances);
+      Put(static_cast<uint8_t>(d.constants.size()));
+      for (const LightConstants& c : d.constants) {
+        // 0 the same at submission, 1 changed, 2 not readable again
+        const uint8_t state = c.submitted.size() != c.recorded.size() ? 2 : c.submitted == c.recorded ? 0 : 1;
+        Put(c.reg);
+        Put(state);
+        Put(static_cast<uint16_t>(c.recorded.size()));
+        Bytes(c.recorded.data(), c.recorded.size());
+        if (state == 1) {
+          ++changed_;
+          Bytes(c.submitted.data(), c.submitted.size());
+        }
+      }
+      ++draws_;
+    }
+  }
+
+  // The frame ends: `qpc_seconds` is the clock flash_watch uses, `values` the camera position and the two exposures.
+  void EndFrame(uint64_t frame, double qpc_seconds, const float (&values)[5]) {
+    std::lock_guard lock(mutex_);
+    if (!active_) return;
+    Put('F');
+    Put(frame);
+    Put(qpc_seconds);
+    Bytes(values, sizeof(values));
+    ++frames_;
+    file_.write(reinterpret_cast<const char*>(pending_.data()), static_cast<std::streamsize>(pending_.size()));
+    written_ += pending_.size();
+    pending_.clear();
+    if (frames_ % 60 == 0) file_.flush();  // the game may be closed without a stop
+    if (!file_ || written_ > kMaxBytes) Close();
+  }
+
+ private:
+  template <typename T>
+  void Put(const T& value) {
+    Bytes(&value, sizeof(value));
+  }
+  void Bytes(const void* data, size_t size) {
+    const auto* p = static_cast<const uint8_t*>(data);
+    pending_.insert(pending_.end(), p, p + size);
+  }
+  uint32_t NameId(const std::string& name) {
+    const auto [it, added] = names_.try_emplace(name, static_cast<uint32_t>(names_.size()));
+    if (added) {
+      Put('N');
+      Put(it->second);
+      Put(static_cast<uint32_t>(name.size()));
+      Bytes(name.data(), name.size());
+    }
+    return it->second;
+  }
+  void Close() {
+    active_ = false;
+    if (file_.is_open()) file_.close();
+    file_.clear();
+    pending_.clear();
+  }
+  std::string StatusLocked() const {
+    return std::string(active_ ? "recording" : "stopped") + ", " + std::to_string(frames_) + " frames, " +
+           std::to_string(draws_) + " passes, " + std::to_string(changed_) + " constants changed before submission, " +
+           std::to_string(written_ >> 20) + " MB";
+  }
+
+  std::mutex mutex_;
+  std::atomic<bool> active_{false};
+  std::ofstream file_;
+  std::vector<uint8_t> pending_;
+  std::unordered_map<std::string, uint32_t> names_;
+  uint64_t written_ = 0, frames_ = 0, draws_ = 0, changed_ = 0;
+};
+
+}  // namespace erdlss

@@ -49,6 +49,7 @@
 #include "taa_jitter.hpp"
 #include "kVegetationMaskCs.h"
 #include "gpu_profiler.hpp"
+#include "light_watch.hpp"
 #include "object_blur.hpp"
 #include "reflex.hpp"
 #include "tree_dump.hpp"
@@ -169,6 +170,7 @@ struct __declspec(uuid("2b0f6a0e-6a47-4c2b-9d2a-5b3c6a1f9e11")) CmdData {
   uint32_t prof_draws = 0;
   int prof_kind = 0;
   uint64_t prof_pipeline = 0;
+  std::vector<erdlss::LightDraw> lights;  // the named passes recorded here (dev remote "lightwatch")
 };
 
 struct Config {
@@ -307,6 +309,7 @@ erdlss::Reflex g_reflex;
 // DLSS Frame Generation through Streamline (ini FrameGeneration); while Streamline runs, its Reflex replaces g_reflex.
 erdlss::FrameGeneration g_fg;
 erdlss::GpuProfiler g_profiler;  // dev remote "gpuprofile"
+erdlss::LightWatch g_light_watch;  // dev remote "lightwatch"
 std::atomic<uint64_t> g_blur_frame{0};  // g_frame of the game's last motion blur (0: not seen)
 std::atomic<uint64_t> g_wind_errors{0};
 std::atomic<uint64_t> g_wind_resolves{0};
@@ -1567,6 +1570,55 @@ bool ReadBoundConstants(command_list* cmd_list, shader_stage stage, uint32_t reg
   std::memcpy(values->data(), mapped, static_cast<size_t>(size));
   dev->unmap_buffer_region(range.buffer);
   return true;
+}
+
+// Dev remote "lightwatch": notes a named draw or dispatch, for lighting passes with the constants bound to it.
+void WatchLight(command_list* cmd_list, CmdData& data, bool compute, uint32_t count, uint32_t instances) {
+  if (!g_light_watch.active()) return;
+  erdlss::LightDraw draw;
+  draw.name = PipelineName(data.current.handle);
+  if (draw.name.empty()) return;
+  draw.frame = g_frame.load();
+  draw.count = count;
+  draw.instances = instances;
+  if (erdlss::LightWatch::IsLight(draw.name)) {
+    device* const dev = cmd_list->get_device();
+    for (uint8_t reg = 0; reg < 14; ++reg) {
+      buffer_range range = {};
+      int at = 0;
+      if (!BoundConstantRange(cmd_list, compute ? shader_stage::compute : shader_stage::pixel, reg, &range, at)) continue;
+      const uint64_t size = (std::min<uint64_t>)(range.size, erdlss::LightWatch::kConstantBytes) & ~uint64_t{3};
+      void* mapped = nullptr;
+      if (size == 0 || !dev->map_buffer_region(range.buffer, range.offset, size, map_access::read_only, &mapped))
+        continue;
+      erdlss::LightConstants c;
+      c.buffer = range.buffer.handle;
+      c.offset = range.offset;
+      c.reg = reg;
+      const auto* bytes = static_cast<const uint8_t*>(mapped);
+      c.recorded.assign(bytes, bytes + size);
+      dev->unmap_buffer_region(range.buffer);
+      draw.constants.push_back(std::move(c));
+    }
+  }
+  data.lights.push_back(std::move(draw));
+}
+
+// The list is submitted: reads the lighting constants again and writes its passes.
+void SubmitLights(device* dev, CmdData& data) {
+  if (data.lights.empty()) return;
+  if (g_light_watch.active()) {
+    for (erdlss::LightDraw& draw : data.lights)
+      for (erdlss::LightConstants& c : draw.constants) {
+        void* mapped = nullptr;
+        if (!dev->map_buffer_region({c.buffer}, c.offset, c.recorded.size(), map_access::read_only, &mapped)) continue;
+        const auto* bytes = static_cast<const uint8_t*>(mapped);
+        c.submitted.assign(bytes, bytes + c.recorded.size());
+        dev->unmap_buffer_region({c.buffer});
+      }
+    g_light_watch.Submit(data.lights, g_frame.load());
+  }
+  data.lights.clear();
 }
 
 // Particle pipelines after the TAA hold the render size in constants the named corrections don't know: on 2026-10-23
@@ -4192,6 +4244,7 @@ void OnExecuteCommandList(command_queue* queue, command_list* cmd_list) {
   else
     g_reflex.OnSubmit();
   auto* const data = cmd_list->get_private_data<CmdData>();
+  if (data != nullptr) SubmitLights(cmd_list->get_device(), *data);
   // Recording can run ahead of presentation. Arm only once the list with these inputs is submitted.
   if (data != nullptr && data->rr_dump) {
     data->rr_dump = false;
@@ -4440,6 +4493,7 @@ bool OnIndirect(command_list* cmd_list, indirect_command, resource, uint64_t, ui
   auto* const data = cmd_list->get_private_data<CmdData>();
   if (!data) return false;
   RestoreIndirectViewport(cmd_list, *data);
+  WatchLight(cmd_list, *data, false, 0, 1);  // the draw count is on the GPU
   const bool expanded = ExpandWeatherDraw(cmd_list, *data);
   if (g_passlog_frame.load() != 0) LogPass(cmd_list, *data, true, expanded);
   return false;
@@ -4772,6 +4826,7 @@ bool OnDrawIndexed(command_list* cmd_list, uint32_t index_count, uint32_t instan
   RestoreIndirectViewport(cmd_list, *data);
   SignList(cmd_list, *data, true);
   ProfileWork(cmd_list, *data, 1);
+  WatchLight(cmd_list, *data, false, index_count, instance_count);
   if (g_burst_armed.load()) CheckBurst(PipelineName(data->current.handle));
   if (data->pass == Pass::kSsrWater && BeforeTaaList(*data))
     SsrWaterDraw(cmd_list, [&](ID3D12GraphicsCommandList* native) {
@@ -5089,6 +5144,7 @@ bool OnDraw(command_list* cmd_list, uint32_t vertex_count, uint32_t instance_cou
   RestoreIndirectViewport(cmd_list, *data);
   SignList(cmd_list, *data, true);
   ProfileWork(cmd_list, *data, 1);
+  WatchLight(cmd_list, *data, false, vertex_count, instance_count);
   if (g_burst_armed.load()) CheckBurst(PipelineName(data->current.handle));
   // Object-only motion blur only while the game's motion blur runs (its passes are skipped when it is off).
   if (data->pass == Pass::kMotionBlur) g_blur_frame = g_frame.load();
@@ -5268,11 +5324,12 @@ bool ResolveUpload(resource* buffer, uint64_t* offset, uint64_t size) {
   return false;
 }
 
-bool OnDispatch(command_list* cmd_list, uint32_t, uint32_t, uint32_t) {
+bool OnDispatch(command_list* cmd_list, uint32_t groups_x, uint32_t groups_y, uint32_t groups_z) {
   auto* const data = cmd_list->get_private_data<CmdData>();
   if (data == nullptr) return false;
   SignList(cmd_list, *data, false);
   ProfileWork(cmd_list, *data, 2);
+  WatchLight(cmd_list, *data, true, groups_x * groups_y * groups_z, 1);
   if (data->post_fix) CorrectPostPass(cmd_list, *data, true);
   const std::string name = PipelineName(data->current.handle);
   if (name.find("_Animation") != std::string::npos) {
@@ -5860,7 +5917,16 @@ void OnPresent(command_queue* queue, swapchain* sc, const rect*, const rect*, ui
   if (last.QuadPart != 0)
     g_frame_time_ms = static_cast<float>(1000.0 * (now.QuadPart - last.QuadPart) / frequency.QuadPart);
   last = now;
-
+  if (g_light_watch.active()) {
+    float values[5];
+    {
+      std::lock_guard lock(g_scene_mutex);
+      std::memcpy(values, g_scene.camera, sizeof(g_scene.camera));
+      values[3] = g_scene.exposure;
+      values[4] = g_scene.pre_exposure;
+    }
+    g_light_watch.EndFrame(frame, static_cast<double>(now.QuadPart) / frequency.QuadPart, values);
+  }
   // Not with Alt, Ctrl or Shift held: Alt+F9 is the NVIDIA App's record shortcut.
   const bool modifier =
       ((GetAsyncKeyState(VK_MENU) | GetAsyncKeyState(VK_CONTROL) | GetAsyncKeyState(VK_SHIFT)) & 0x8000) != 0;
@@ -6291,6 +6357,13 @@ void OnReshadePresent(effect_runtime* runtime) {
                   static_cast<unsigned long long>(g_rt_edit_fail[5].load()),
                   static_cast<unsigned long long>(g_rt_edit_fail[6].load()));
     result = text;
+  } else if (command == "lightwatch") {  // "lightwatch <name>" records until "lightwatch stop"; alone it reports
+    if (arg == "stop")
+      result = g_light_watch.Stop();
+    else if (arg.empty())
+      result = g_light_watch.Status();
+    else
+      result = g_light_watch.Start(g_addon_dir / L"shots" / ("lightwatch_" + arg + ".bin")) ? "recording" : "no file";
   } else if (command == "passlog") {
     g_passlog_frame = g_frame.load() + 1;
     result = "logging the next frame's named draws to shots/passlog.txt";
