@@ -14,13 +14,18 @@ them with the release.
   unchanged since 0.4.3. It stayed at 1 for 6,554 evaluations.
 - **FG.** Off, 2x, 4x, 6x and dynamic switch live; so does the UI recomposition request.
 - **Upgrade and HDR.** A 0.4.3 settings file works unchanged (`Preset=0` still follows NVIDIA) at 4K HDR10 with the separate
-  HDR add-on: DLAA, 67%, off and on. RR and FG were checked in SDR only.
+  HDR add-on: DLAA, 67%, off and on.
+- **Colour of the other four runs.** The save has the game's HDR on, and those runs left out the HDR add-on. Their flat grey
+  captures fit PQ images on a swap chain still tagged SDR, so the picture looked washed out. They are neither clean SDR
+  nor correct HDR10 checks of the output; RR and FG still need one with the tag right. The add-on's output code is unchanged
+  since 0.4.3. Not known: whether players with HDR on and no HDR add-on see the same.
 - **Stability.** Five launches, up to 30,000 frames, zero evaluation failures.
 - **Not covered:** other GPUs, combat and long sessions.
 - **High-FPS flashes: not reproduced.** `tools/flash_watch` recorded 30,151 frames in Stormfoot Catacombs and just
-  outside at 1080p SDR, 27,747 of them with FG on: standing, panning, walking, after scale changes, with preset L and with
+  outside at 1080p, 27,747 of them with FG on: standing, panning, walking, after scale changes, with preset L and with
   RR. None was a whole-screen flash. The recorder sees only part of the generated frames (about half at 2x), and Mistwood
-  was not revisited, so this is not evidence of a fix.
+  was not revisited, so this is not evidence of a fix. On PQ images the 4% threshold means roughly 11 to 14% less light, and
+  the recorded case was in SDR, which these runs did not match.
 
 ## 0.4.4 changes · model selection and HDR checks
 

@@ -19,5 +19,6 @@ dynamic. The "missed" figure does not include all of these, so count displayed f
 compare. A clean 2x recording may hold only one frame of each pair.
 
 **Checks.** One-frame dips planted in real recordings were all found (102 of 102 at each of 30%, 10% and 5% over the
-whole screen, and 30% and 15% over a quarter of it) with no false alarms. A "dark tile" can be scenery passing close to the
+whole screen, and 30% and 15% over a quarter of it) with no false alarms. These are changes in the stored pixel value. In an
+HDR (PQ) picture 5% lower means about 13 to 18% less light, so weaker flashes can pass; lower `--threshold` there. A "dark tile" can be scenery passing close to the
 camera: look at the frames before calling it a flash.
