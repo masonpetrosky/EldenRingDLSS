@@ -22,3 +22,13 @@ compare. A clean 2x recording may hold only one frame of each pair.
 whole screen, and 30% and 15% over a quarter of it) with no false alarms. These are changes in the stored pixel value. In an
 HDR (PQ) picture 5% lower means about 13 to 18% less light, so weaker flashes can pass; lower `--threshold` there. A "dark tile" can be scenery passing close to the
 camera: look at the frames before calling it a flash.
+
+## Lighting that flips with the camera angle
+
+`light_flip.py` looks for the other kind of fault: light on parts of the scene that changes and stays changed. Pan the camera
+slowly to one side and back, twice, while recording, then run `python tools\flash_watch\light_flip.py out.bin`. It compares
+each view with the same view in the other passes and lists sudden changes between neighbouring frames. `--sheet pair.png`
+(needs Pillow) saves the clearest pair.
+
+In synthetic pans over a screenshot it found every planted change of 20% or more over half the picture, with no false
+alarms on two clean pans. Those pans have no depth, so record the same movement with Frame Generation off as a baseline.
