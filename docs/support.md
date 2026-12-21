@@ -29,6 +29,7 @@ older add-on, Ray Reconstruction could run while custom rays were missing.
 | Distant tree shimmer | Keep `WindTrees=1` and try `WindTreeDistance=50` in the overlay or INI. This fades out tree wind motion between 37.5 and 50 metres. Camera motion stays active. Set the distance to 0 to restore unlimited range. `WindTrees=0` disables tree wind motion at every distance. |
 | Strong moving shadows or fine foliage that crawls | Compare the same view with Frame Generation off. Try 67% or 100% with preset K. Restart after setting the scale so the texture mip bias matches it. Lighting, wind and camera motion all matter. |
 | Brief dark flashes while moving at high frame rates | Try `FrameGeneration=0` and restart. Try the normal 60 FPS cap separately. Please report whether this happens with ray tracing off, and whether changing scale after launch matters. Still under investigation. |
+| HDR looks grey or washed out | Compare the same view offline without ReShade. On our test PC, game 1.17.2 looked the same with no mods loaded, so the add-on may not be the cause. Report your GPU, driver, Windows HDR setting and whether it differs. |
 | Freeze on a resolution switch with Frame Generation | Select the final resolution with Frame Generation off, restart, then try fixed 2x before Dynamic. If startup fails, set `FrameGeneration=0` in the INI with the game closed. DSR and DLDSR on laptops still need confirmation. |
 
 ### Wine and Proton
