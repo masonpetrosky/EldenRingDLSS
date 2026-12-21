@@ -20,7 +20,11 @@ def load(path):
 
 
 def read(path):
-    """Names, frames and pipelines made: (name, clock when done, ms in the driver, below 0 if not known, ms of ours)."""
+    """Names, frames and pipelines made: (name, clock when done, ms compiling, ms of ours).
+
+    Compiling is below 0 for a pipeline the game loaded ready-made from its pipeline library: ReShade reports those
+    without the event that starts the clock.
+    """
     data = Path(path).read_bytes()
     version = data[:4]
     if version not in (b"LWT1", b"LWT2", b"LWT3"):
@@ -95,9 +99,11 @@ def main():
           + (f", first frame at {clock[0]:.6f}" if args.clock else ""))
     step = np.diff(time) * 1000
     print("longest frames: " + ", ".join(f"{step[i]:.0f} ms at {time[i + 1]:.2f} s" for i in np.argsort(-step)[:8]))
-    print(f"pipelines made: {len(made)}, driver {sum(max(m[2], 0) for m in made):.0f} ms, ours {sum(m[3] for m in made):.0f} ms")
-    for name, at, driver, ours in sorted(made, key=lambda m: -(max(m[2], 0) + m[3]))[:12]:
-        print(f"   {at - clock[0]:.3f} s: {name}, driver {driver:.1f} ms, ours {ours:.1f} ms")
+    fresh = [m for m in made if m[2] >= 0]
+    print(f"pipelines: {len(fresh)} compiled ({sum(m[2] for m in fresh):.0f} ms), {len(made) - len(fresh)} loaded ready-made; "
+          f"ours {sum(m[3] for m in made):.0f} ms")
+    for name, at, compiled, ours in sorted(fresh, key=lambda m: -m[2])[:12]:
+        print(f"   {at - clock[0]:.3f} s: {name} compiled in {compiled:.1f} ms, ours {ours:.1f} ms")
     counts = np.zeros((len(names), len(frames)), np.int32)
     changed = defaultdict(list)
     for f, (_, _, _, draws) in enumerate(frames):
