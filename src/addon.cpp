@@ -310,6 +310,7 @@ erdlss::Reflex g_reflex;
 erdlss::FrameGeneration g_fg;
 erdlss::GpuProfiler g_profiler;  // dev remote "gpuprofile"
 erdlss::LightWatch g_light_watch;  // dev remote "lightwatch"
+int g_moment_seconds = 0, g_moment_key = VK_F8;  // ini MomentSeconds, MomentKey (development, light_watch.hpp)
 std::atomic<uint64_t> g_blur_frame{0};  // g_frame of the game's last motion blur (0: not seen)
 std::atomic<uint64_t> g_wind_errors{0};
 std::atomic<uint64_t> g_wind_resolves{0};
@@ -745,6 +746,8 @@ void LoadConfig() {
   g_rr_preset = dlss_models::RrSetting(ReadInt(L"RayReconstructionPreset", 0));
   g_config.render_scale = std::clamp(ReadFloat(L"RenderScale", 1.0f), kMinRenderScale, 1.0f);
   g_config.toggle_key = ReadInt(L"ToggleKey", VK_F9);
+  g_moment_seconds = std::clamp(ReadInt(L"MomentSeconds", 0), 0, 60);
+  g_moment_key = ReadInt(L"MomentKey", VK_F8);
   g_config.game_sharpening = ReadInt(L"GameSharpening", 0) != 0;
   g_config.sharpen_strength = ReadFloat(L"SharpenStrength", 0.25f);
   g_config.game_exposure = ReadInt(L"GameExposure", 1) != 0;
@@ -1622,6 +1625,34 @@ void SubmitLights(device* dev, CmdData& data) {
     g_light_watch.Submit(data.lights, g_frame.load());
   }
   data.lights.clear();
+}
+
+double QpcSeconds() {
+  LARGE_INTEGER now, frequency;
+  QueryPerformanceCounter(&now);
+  QueryPerformanceFrequency(&frequency);
+  return static_cast<double>(now.QuadPart) / static_cast<double>(frequency.QuadPart);
+}
+
+// Writes the last seconds the light watch holds, on a thread of its own, then tells the screen recorder
+// (flash_watch --moments) to do the same; that one beeps when both are saved.
+void SaveMoment() {
+  std::vector<erdlss::LightWatch::Part> parts = g_light_watch.RingParts();
+  SYSTEMTIME t;
+  GetLocalTime(&t);
+  wchar_t name[48];
+  std::swprintf(name, 48, L"moment_%02u%02u%02u_light.bin", t.wHour, t.wMinute, t.wSecond);
+  std::thread([parts = std::move(parts), path = g_addon_dir / L"shots" / name] {
+    if (!erdlss::LightWatch::WriteParts(path, parts)) {
+      Log(reshade::log::level::warning, "Moment: nothing saved.");
+      return;
+    }
+    Log(reshade::log::level::info, "Moment: saved " + std::to_string(parts.size() - 1) + " frames.");
+    if (const HANDLE event = OpenEventW(EVENT_MODIFY_STATE, FALSE, L"Local\\ERDLSS_Moment")) {
+      SetEvent(event);
+      CloseHandle(event);
+    }
+  }).detach();
 }
 
 // Particle pipelines after the TAA hold the render size in constants the named corrections don't know: on 2026-10-23
@@ -3185,6 +3216,31 @@ void OnInitPipeline(device* dev, pipeline_layout layout, uint32_t count, const p
   if (pass == Pass::kOther) return;
   std::unique_lock lock(g_pipeline_mutex);
   g_pipelines[p.handle] = pass;
+}
+
+// While moments are kept: the time the driver takes for each pipeline (between these two events, on one thread), and
+// what OnInitPipeline adds with the add-on's own copies.
+thread_local double t_pipeline_start = 0;
+
+bool OnCreatePipeline(device*, pipeline_layout, uint32_t, const pipeline_subobject*) {
+  t_pipeline_start = QpcSeconds();
+  return false;
+}
+
+void OnInitPipelineTimed(device* dev, pipeline_layout layout, uint32_t count, const pipeline_subobject* subobjects,
+                         pipeline p) {
+  const double made = QpcSeconds(), start = std::exchange(t_pipeline_start, 0.0);
+  OnInitPipeline(dev, layout, count, subobjects, p);
+  if (dev != g_device || !g_light_watch.active()) return;
+  std::string name = PipelineName(p.handle);
+  if (name.empty()) {
+    std::shared_lock lock(g_material_mutex);
+    const auto it = g_material_vs.find(p.handle);
+    name = it == g_material_vs.end() ? "unnamed" : it->second.name;
+  }
+  const double end = QpcSeconds();
+  g_light_watch.Pipeline(name, end, start > 0 ? static_cast<float>(1000 * (made - start)) : -1.0f,
+                         static_cast<float>(1000 * (end - made)));
 }
 
 void OnDestroyPipeline(device* dev, pipeline p) {
@@ -5938,6 +5994,11 @@ void OnPresent(command_queue* queue, swapchain* sc, const rect*, const rect*, ui
     SaveConfig();
     Log(reshade::log::level::info, DlssEnabled() ? "DLSS on." : "DLSS off (game TAA).");
   }
+  if (g_moment_seconds > 0 && KeyPressed(g_moment_key) && !modifier) {
+    DWORD process = 0;
+    GetWindowThreadProcessId(GetForegroundWindow(), &process);
+    if (process == GetCurrentProcessId()) SaveMoment();
+  }
 
   if (g_recreate.exchange(false) && g_nvidia_ready) {
     g_rr_active = false;
@@ -6360,6 +6421,9 @@ void OnReshadePresent(effect_runtime* runtime) {
                   static_cast<unsigned long long>(g_rt_edit_fail[5].load()),
                   static_cast<unsigned long long>(g_rt_edit_fail[6].load()));
     result = text;
+  } else if (command == "moment") {  // what MomentKey does; needs MomentSeconds in the ini
+    SaveMoment();
+    result = g_light_watch.Status();
   } else if (command == "lightwatch") {  // "lightwatch <name>" records until "lightwatch stop"; alone it reports
     if (arg == "stop")
       result = g_light_watch.Stop();
@@ -6852,7 +6916,13 @@ BOOL APIENTRY DllMain(HMODULE module, DWORD reason, LPVOID) {
       reshade::register_event<reshade::addon_event::close_command_list>(OnCloseCommandList);
       reshade::register_event<reshade::addon_event::bind_render_targets_and_depth_stencil>(OnBindRenderTargets);
       reshade::register_event<reshade::addon_event::create_sampler>(OnCreateSampler);
-      reshade::register_event<reshade::addon_event::init_pipeline>(OnInitPipeline);
+      if (g_moment_seconds > 0) {
+        g_light_watch.StartRing(g_moment_seconds);
+        reshade::register_event<reshade::addon_event::create_pipeline>(OnCreatePipeline);
+        reshade::register_event<reshade::addon_event::init_pipeline>(OnInitPipelineTimed);
+      } else {
+        reshade::register_event<reshade::addon_event::init_pipeline>(OnInitPipeline);
+      }
       reshade::register_event<reshade::addon_event::destroy_pipeline>(OnDestroyPipeline);
       reshade::register_event<reshade::addon_event::bind_pipeline>(OnBindPipeline);
       reshade::register_event<reshade::addon_event::bind_index_buffer>(OnBindIndexBuffer);

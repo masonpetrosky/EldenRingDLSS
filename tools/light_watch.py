@@ -16,11 +16,16 @@ MOST = 120  # frames
 
 
 def load(path):
+    return read(path)[:2]
+
+
+def read(path):
+    """Names, frames and pipelines made: (name, clock when done, ms in the driver, below 0 if not known, ms of ours)."""
     data = Path(path).read_bytes()
     version = data[:4]
-    if version not in (b"LWT1", b"LWT2"):
+    if version not in (b"LWT1", b"LWT2", b"LWT3"):
         raise SystemExit(f"{path}: not a lightwatch file")
-    names, frames, draws, at = {}, [], [], 4
+    names, frames, draws, made, at = {}, [], [], [], 4
     try:
         while at < len(data):
             kind = data[at:at + 1]
@@ -32,7 +37,7 @@ def load(path):
             elif kind == b"D":
                 i, late, count, instances = struct.unpack_from("<4I", data, at)
                 at += 16
-                textures = struct.unpack_from("<8Q", data, at) if version == b"LWT2" else ()
+                textures = struct.unpack_from("<8Q", data, at) if version != b"LWT1" else ()
                 at += 8 * len(textures)
                 buffers = data[at]
                 at += 1
@@ -48,6 +53,9 @@ def load(path):
                         at += size
                     constants[reg] = (state, first, second)
                 draws.append((i, late, count, instances, constants, textures))
+            elif kind == b"P":
+                made.append(struct.unpack_from("<Id2f", data, at))
+                at += 20
             elif kind == b"F":
                 frame, time, *values = struct.unpack_from("<Qd5f", data, at)
                 at += 36
@@ -57,7 +65,7 @@ def load(path):
                 raise SystemExit(f"{path}: unknown record {kind} at {at}")
     except struct.error:
         pass  # the last frame was cut off
-    return names, frames
+    return names, frames, [(names.get(i, "?"), *rest) for i, *rest in made]
 
 
 def dropouts(series):
@@ -78,13 +86,18 @@ def main():
     parser.add_argument("--at", type=float, nargs="*", default=[])
     parser.add_argument("--clock", action="store_true")
     args = parser.parse_args()
-    names, frames = load(args.file)
+    names, frames, made = read(args.file)
     if len(frames) < 3:
         raise SystemExit("fewer than 3 frames")
     clock = np.array([f[1] for f in frames])
     time = clock - clock[0]
     print(f"{len(frames)} frames, {time[-1]:.1f} s, {(len(frames) - 1) / time[-1]:.0f}/s"
           + (f", first frame at {clock[0]:.6f}" if args.clock else ""))
+    step = np.diff(time) * 1000
+    print("longest frames: " + ", ".join(f"{step[i]:.0f} ms at {time[i + 1]:.2f} s" for i in np.argsort(-step)[:8]))
+    print(f"pipelines made: {len(made)}, driver {sum(max(m[2], 0) for m in made):.0f} ms, ours {sum(m[3] for m in made):.0f} ms")
+    for name, at, driver, ours in sorted(made, key=lambda m: -(max(m[2], 0) + m[3]))[:12]:
+        print(f"   {at - clock[0]:.3f} s: {name}, driver {driver:.1f} ms, ours {ours:.1f} ms")
     counts = np.zeros((len(names), len(frames)), np.int32)
     changed = defaultdict(list)
     for f, (_, _, _, draws) in enumerate(frames):

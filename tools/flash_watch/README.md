@@ -32,3 +32,16 @@ each view with the same view in the other passes and lists sudden changes betwee
 
 In synthetic pans over a screenshot it found every planted change of 20% or more over half the picture, with no false
 alarms on two clean pans. Those pans have no depth, so record the same movement with Frame Generation off as a baseline.
+
+## Flashes too rare to record on purpose
+
+Set `MomentSeconds=30` in `EldenRingDLSS.ini` before the start: the add-on then keeps the last 30 seconds of its light watch
+in memory (named passes, the constants and textures of the lighting passes, frame times, and every pipeline the game creates
+with the driver's time and ours). Start the screen recorder before the game; it waits for it and ends with it:
+
+    flash_watch --moments <game copy>\EldenRingDLSS\shots 30
+
+F8 (`MomentKey`, a virtual key code) writes `moment_<time>_light.bin`, then the screen recorder writes
+`moment_<time>_screen.bin` and `.start` and beeps once both are saved. Remote `moment` does the same. Read them with
+`tools/light_watch.py`, `analyze.py` and `light_flip.py`; the `.start` value plus a frame's time is the clock of the light file.
+Both keys are for development and off by default.

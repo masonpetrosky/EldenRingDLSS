@@ -94,7 +94,25 @@ void CheckLightWatch(const fs::path& path) {
   Check(!watch.active() && status.rfind("stopped, 200 frames, 995 passes, 1 constants changed", 0) == 0, status.c_str());
   std::ifstream in(path, std::ios::binary);
   char magic[4] = {};
-  Check(in.read(magic, 4) && std::string_view(magic, 4) == "LWT2", "the recording must start with its mark");
+  Check(in.read(magic, 4) && std::string_view(magic, 4) == "LWT3", "the recording must start with its mark");
+
+  // Kept in memory: only the last half second, with the names of passes and pipelines from before it.
+  watch.StartRing(0.5);
+  Check(watch.active() && watch.RingParts().empty(), "an empty ring has nothing to save");
+  Check(!LightWatch::WriteParts(path, {}), "saving nothing must fail");
+  for (uint64_t frame = 0; frame < 200; ++frame) {
+    watch.Submit({{"GXLightAcc_DPointLight", frame, 36, 1, {}}}, frame);
+    if (frame == 180) watch.Pipeline("Late_Material", 1001.795, 12.5f, 3.0f);
+    watch.EndFrame(frame, 1000.0 + frame / 100.0, {1, 2, 3, 4, 5});
+  }
+  const std::vector<LightWatch::Part> parts = watch.RingParts();
+  Check(parts.size() >= 51 && parts.size() <= 52, "the ring must hold its seconds and no more");
+  fs::path ring = path;
+  ring.replace_extension(".ring.bin");
+  Check(LightWatch::WriteParts(ring, parts) && fs::file_size(ring) > 51 * 36, "save the ring");
+  Check(watch.active() && !watch.RingParts().empty(), "saving must not stop the ring");
+  watch.Stop();
+  Check(!watch.active() && watch.RingParts().empty(), "stopping empties the ring");
 }
 
 void CheckModelSelection() {  using namespace dlss_models;

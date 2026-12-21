@@ -2,6 +2,10 @@
 // included). The image is reduced on the GPU, so the recording keeps up at 240 Hz and 4K.
 //
 //   flash_watch <out.bin> <seconds>
+//   flash_watch --moments <folder> <seconds> [process.exe]
+//
+// The second form keeps the last seconds in memory while the process (eldenring.exe) runs. Each time the add-on has saved
+// its own part (MomentSeconds in its ini, F8) it writes moment_<time>_screen.bin and .start, then beeps.
 //
 // Output: "FLSH", width, height, count (u32 each), then per frame: present time in seconds (f64), frames the display
 // showed since the last record (u32, above 1 means some were missed), padding (u32), width*height BGRA pixels.
@@ -9,6 +13,7 @@
 #include <d3d11.h>
 #include <dxgi1_6.h>
 #include <windows.h>
+#include <tlhelp32.h>
 #include <wrl/client.h>
 
 #include <cstdint>
@@ -16,6 +21,9 @@
 #include <cstdlib>
 #include <cstring>
 #include <deque>
+#include <memory>
+#include <string>
+#include <thread>
 #include <vector>
 
 using Microsoft::WRL::ComPtr;
@@ -39,14 +47,38 @@ struct Pending {
   uint32_t shown;
 };
 
+using Record = std::shared_ptr<const std::vector<uint8_t>>;  // one frame as it is stored
+
+bool Save(const std::string& path, UINT width, UINT height, const std::deque<Record>& records) {
+  std::FILE* file = nullptr;
+  if (fopen_s(&file, path.c_str(), "wb") != 0 || file == nullptr) return false;
+  const uint32_t header[3] = {width, height, static_cast<uint32_t>(records.size())};
+  bool ok = std::fwrite("FLSH", 1, 4, file) == 4 && std::fwrite(header, 4, 3, file) == 3;
+  for (const Record& r : records) ok = ok && std::fwrite(r->data(), 1, r->size(), file) == r->size();
+  return std::fclose(file) == 0 && ok;
+}
+
+bool Running(const char* process) {
+  const HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+  if (snapshot == INVALID_HANDLE_VALUE) return true;
+  PROCESSENTRY32 entry = {sizeof(entry)};
+  bool found = false;
+  for (BOOL more = Process32First(snapshot, &entry); more && !found; more = Process32Next(snapshot, &entry))
+    found = _stricmp(entry.szExeFile, process) == 0;
+  CloseHandle(snapshot);
+  return found;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
-  if (argc != 3) {
-    std::fprintf(stderr, "flash_watch <out.bin> <seconds>\n");
+  const bool moments = argc >= 4 && std::strcmp(argv[1], "--moments") == 0;
+  if (moments ? argc > 5 : argc != 3) {
+    std::fprintf(stderr, "flash_watch <out.bin> <seconds>\nflash_watch --moments <folder> <seconds> [process.exe]\n");
     return 1;
   }
-  const double seconds = std::atof(argv[2]);
+  const double seconds = std::atof(argv[moments ? 3 : 2]);
+  const char* const process = argc == 5 ? argv[4] : "eldenring.exe";
   if (seconds <= 0 || seconds > 120) {
     std::fprintf(stderr, "1 to 120 seconds\n");
     return 1;
@@ -69,7 +101,21 @@ int main(int argc, char** argv) {
   ComPtr<IDXGIOutput1> output1;
   Check(output.As(&output1), "IDXGIOutput1");
   ComPtr<IDXGIOutputDuplication> duplication;
-  Check(output1->DuplicateOutput(device.Get(), &duplication), "DuplicateOutput");
+  // The game changes the display mode while it starts, so moments wait for the screen to come back.
+  const auto connect = [&] {
+    duplication.Reset();
+    HRESULT hr = output1->DuplicateOutput(device.Get(), &duplication);
+    for (int i = 0; moments && FAILED(hr) && i < 240; ++i) {
+      Sleep(250);
+      hr = output1->DuplicateOutput(device.Get(), &duplication);
+    }
+    Check(hr, "DuplicateOutput");
+  };
+  connect();
+  const HANDLE save = moments ? CreateEventW(nullptr, FALSE, FALSE, L"Local\\ERDLSS_Moment") : nullptr;
+  if (moments && save == nullptr) Fail("CreateEvent", HRESULT_FROM_WIN32(GetLastError()));
+  bool seen = false;       // the process has been running
+  double next_look = 0;    // for the process
 
   LARGE_INTEGER frequency, now;
   QueryPerformanceFrequency(&frequency);
@@ -86,34 +132,70 @@ int main(int argc, char** argv) {
   D3D11_TEXTURE2D_DESC small_desc = {};
   std::vector<ComPtr<ID3D11Texture2D>> free_list;
   std::deque<Pending> pending;
-  std::vector<uint8_t> records;
-  uint32_t count = 0;
+  std::deque<Record> records;
+  std::deque<double> times;
 
   const auto drain = [&](size_t keep) {
     while (pending.size() > keep) {
       Pending& p = pending.front();
       D3D11_MAPPED_SUBRESOURCE map;
       Check(context->Map(p.staging.Get(), 0, D3D11_MAP_READ, 0, &map), "Map");
-      const size_t row = small_desc.Width * 4, at = records.size();
-      const uint32_t padding = 0;
-      records.resize(at + 16 + row * small_desc.Height);
-      std::memcpy(&records[at], &p.time, 8);
-      std::memcpy(&records[at + 8], &p.shown, 4);
-      std::memcpy(&records[at + 12], &padding, 4);
+      const size_t row = small_desc.Width * 4;
+      std::vector<uint8_t> record(16 + row * small_desc.Height);  // the padding stays 0
+      std::memcpy(&record[0], &p.time, 8);
+      std::memcpy(&record[8], &p.shown, 4);
       for (UINT y = 0; y < small_desc.Height; ++y)
-        std::memcpy(&records[at + 16 + y * row], static_cast<const uint8_t*>(map.pData) + y * map.RowPitch, row);
+        std::memcpy(&record[16 + y * row], static_cast<const uint8_t*>(map.pData) + y * map.RowPitch, row);
+      records.push_back(std::make_shared<const std::vector<uint8_t>>(std::move(record)));
+      times.push_back(p.time);
+      while (moments && times.front() < times.back() - seconds) records.pop_front(), times.pop_front();
       context->Unmap(p.staging.Get(), 0);
       free_list.push_back(std::move(p.staging));
       pending.pop_front();
-      ++count;
     }
   };
 
-  while (elapsed() < seconds) {
+  while (moments || elapsed() < seconds) {
+    if (moments && elapsed() >= next_look) {
+      next_look = elapsed() + 2;
+      const bool running = Running(process);
+      if (!running && (seen || elapsed() > 120)) break;
+      seen = seen || running;
+    }
+    if (moments && WaitForSingleObject(save, 0) == WAIT_OBJECT_0) {
+      drain(0);
+      SYSTEMTIME t;
+      GetLocalTime(&t);
+      char name[40];
+      std::snprintf(name, sizeof(name), "\\moment_%02u%02u%02u_screen", t.wHour, t.wMinute, t.wSecond);
+      std::thread([records, start, path = std::string(argv[2]) + name, w = small_desc.Width, h = small_desc.Height] {
+        bool ok = !records.empty() && Save(path + ".bin", w, h, records);
+        std::FILE* file = nullptr;
+        if (ok && fopen_s(&file, (path + ".start").c_str(), "w") == 0) {
+          std::fprintf(file, "start %.6f\n", start);
+          std::fclose(file);
+        } else {
+          ok = false;
+        }
+        MessageBeep(ok ? MB_OK : MB_ICONHAND);
+        std::printf("%s: %zu frames\n", ok ? path.c_str() : "NOT saved", records.size());
+        std::fflush(stdout);
+      }).detach();
+    }
     DXGI_OUTDUPL_FRAME_INFO info;
     ComPtr<IDXGIResource> resource;
     const HRESULT hr = duplication->AcquireNextFrame(50, &info, &resource);
     if (hr == DXGI_ERROR_WAIT_TIMEOUT) continue;
+    if (hr == DXGI_ERROR_ACCESS_LOST && moments) {
+      drain(0);
+      records.clear();
+      times.clear();
+      reduced.Reset();
+      view.Reset();
+      free_list.clear();
+      connect();
+      continue;
+    }
     if (hr == DXGI_ERROR_ACCESS_LOST) {
       std::fprintf(stderr, "The display mode changed at %.2f s; stopped there.\n", elapsed());
       break;
@@ -143,7 +225,6 @@ int main(int argc, char** argv) {
       small_desc.MiscFlags = 0;
       small_desc.Usage = D3D11_USAGE_STAGING;
       small_desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
-      records.reserve(static_cast<size_t>(seconds * 260) * (16 + small_desc.Width * small_desc.Height * 4));
     }
     context->CopySubresourceRegion(reduced.Get(), 0, 0, 0, 0, frame.Get(), 0, nullptr);
     duplication->ReleaseFrame();
@@ -162,18 +243,15 @@ int main(int argc, char** argv) {
     pending.push_back(std::move(p));
     drain(6);
   }
+  if (moments) {
+    Sleep(1500);  // a save may still be writing
+    return 0;
+  }
   drain(0);
-
-  std::FILE* file = nullptr;
-  if (fopen_s(&file, argv[1], "wb") != 0 || file == nullptr) {
+  if (!Save(argv[1], small_desc.Width, small_desc.Height, records)) {
     std::fprintf(stderr, "Could not write %s\n", argv[1]);
     return 1;
   }
-  const uint32_t header[3] = {small_desc.Width, small_desc.Height, count};
-  std::fwrite("FLSH", 1, 4, file);
-  std::fwrite(header, 4, 3, file);
-  std::fwrite(records.data(), 1, records.size(), file);
-  std::fclose(file);
-  std::printf("%u frames\n", count);
+  std::printf("%zu frames\n", records.size());
   return 0;
 }

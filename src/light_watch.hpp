@@ -4,6 +4,9 @@
 // constants are read when the draw is recorded and again when its command list is submitted, so values overwritten in
 // between show. A light missing from a frame was left out by the game; the same lights with other values were not.
 // tools/light_watch.py reads the file.
+// With MomentSeconds in the ini it instead keeps the last seconds in memory, and MomentKey (F8) writes them: for
+// flashes too rare to record on purpose (tools/flash_watch/README.md). Both also hold every pipeline the game creates,
+// with the time the driver took and the time the add-on's own copies took.
 // SPDX-License-Identifier: MIT
 
 #pragma once
@@ -13,8 +16,10 @@
 #include <atomic>
 #include <cstdint>
 #include <cstring>
+#include <deque>
 #include <filesystem>
 #include <fstream>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <string_view>
@@ -43,6 +48,8 @@ class LightWatch {
  public:
   static constexpr uint32_t kConstantBytes = 256;       // of each buffer
   static constexpr uint64_t kMaxBytes = 2ull << 30;     // the recording ends there
+  static constexpr uint64_t kMaxRingBytes = 768ull << 20;
+  using Part = std::shared_ptr<const std::vector<uint8_t>>;
 
   // The lights, and the local environment-map regions that give an area its surrounding light.
   static bool IsLight(std::string_view name) {
@@ -58,11 +65,55 @@ class LightWatch {
     std::filesystem::create_directories(path.parent_path(), ec);
     file_.open(path, std::ios::binary | std::ios::trunc);
     if (!file_) return false;
-    names_.clear();
-    pending_.assign({'L', 'W', 'T', '2'});
-    written_ = frames_ = draws_ = changed_ = 0;
+    Reset();
+    pending_ = Mark();
     active_ = true;
     return true;
+  }
+
+  // Keeps the last `seconds` in memory instead of writing a file.
+  void StartRing(double seconds) {
+    std::lock_guard lock(mutex_);
+    Close();
+    Reset();
+    ring_seconds_ = seconds;
+    active_ = seconds > 0;
+  }
+
+  // What the ring holds now, as the parts of a file for WriteParts (which may run on another thread).
+  std::vector<Part> RingParts() {
+    std::lock_guard lock(mutex_);
+    if (ring_.empty()) return {};
+    std::vector<uint8_t> head = Mark();
+    pending_.swap(head);  // the names are stored once, before the frames
+    for (const auto& [name, id] : names_) PutName(name, id);
+    pending_.swap(head);
+    std::vector<Part> parts{std::make_shared<const std::vector<uint8_t>>(std::move(head))};
+    for (const auto& [time, part] : ring_) parts.push_back(part);
+    return parts;
+  }
+
+  static bool WriteParts(const std::filesystem::path& path, const std::vector<Part>& parts) {
+    if (parts.empty()) return false;
+    std::error_code ec;
+    std::filesystem::create_directories(path.parent_path(), ec);
+    std::ofstream out(path, std::ios::binary | std::ios::trunc);
+    for (const Part& p : parts)
+      out.write(reinterpret_cast<const char*>(p->data()), static_cast<std::streamsize>(p->size()));
+    out.close();
+    return !out.fail();
+  }
+
+  // The game created a pipeline: when it was done, the driver's time (below 0: not known) and the add-on's.
+  void Pipeline(const std::string& name, double qpc_seconds, float driver_ms, float own_ms) {
+    std::lock_guard lock(mutex_);
+    if (!active_) return;
+    const uint32_t id = NameId(name);
+    Put('P');
+    Put(id);
+    Put(qpc_seconds);
+    Put(driver_ms);
+    Put(own_ms);
   }
 
   std::string Stop() {
@@ -115,6 +166,18 @@ class LightWatch {
     Put(qpc_seconds);
     Bytes(values, sizeof(values));
     ++frames_;
+    if (ring_seconds_ > 0) {
+      const size_t size = pending_.size();
+      ring_.emplace_back(qpc_seconds, std::make_shared<const std::vector<uint8_t>>(std::move(pending_)));
+      ring_bytes_ += size;
+      while (ring_.front().first < qpc_seconds - ring_seconds_ || ring_bytes_ > kMaxRingBytes) {
+        ring_bytes_ -= ring_.front().second->size();
+        ring_.pop_front();
+      }
+      pending_ = {};
+      pending_.reserve(size + size / 4);
+      return;
+    }
     file_.write(reinterpret_cast<const char*>(pending_.data()), static_cast<std::streamsize>(pending_.size()));
     written_ += pending_.size();
     pending_.clear();
@@ -133,24 +196,34 @@ class LightWatch {
   }
   uint32_t NameId(const std::string& name) {
     const auto [it, added] = names_.try_emplace(name, static_cast<uint32_t>(names_.size()));
-    if (added) {
-      Put('N');
-      Put(it->second);
-      Put(static_cast<uint32_t>(name.size()));
-      Bytes(name.data(), name.size());
-    }
+    if (added && ring_seconds_ <= 0) PutName(name, it->second);
     return it->second;
+  }
+  void PutName(const std::string& name, uint32_t id) {
+    Put('N');
+    Put(id);
+    Put(static_cast<uint32_t>(name.size()));
+    Bytes(name.data(), name.size());
+  }
+  static std::vector<uint8_t> Mark() { return {'L', 'W', 'T', '3'}; }
+  void Reset() {
+    names_.clear();
+    written_ = frames_ = draws_ = changed_ = 0;
   }
   void Close() {
     active_ = false;
     if (file_.is_open()) file_.close();
     file_.clear();
     pending_.clear();
+    ring_.clear();
+    ring_bytes_ = 0;
+    ring_seconds_ = 0;
   }
   std::string StatusLocked() const {
     return std::string(active_ ? "recording" : "stopped") + ", " + std::to_string(frames_) + " frames, " +
            std::to_string(draws_) + " passes, " + std::to_string(changed_) + " constants changed before submission, " +
-           std::to_string(written_ >> 20) + " MB";
+           std::to_string((ring_seconds_ > 0 ? ring_bytes_ : written_) >> 20) +
+           (ring_seconds_ > 0 ? " MB in memory, " + std::to_string(ring_.size()) + " frames" : " MB");
   }
 
   std::mutex mutex_;
@@ -159,6 +232,9 @@ class LightWatch {
   std::vector<uint8_t> pending_;
   std::unordered_map<std::string, uint32_t> names_;
   uint64_t written_ = 0, frames_ = 0, draws_ = 0, changed_ = 0;
+  double ring_seconds_ = 0;  // above 0: kept in memory
+  std::deque<std::pair<double, Part>> ring_;
+  uint64_t ring_bytes_ = 0;
 };
 
 }  // namespace erdlss
