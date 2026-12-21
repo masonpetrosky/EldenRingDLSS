@@ -1,15 +1,17 @@
 # Changelog
 
-## Unreleased
+## 0.4.4 (not released yet)
 
+- From 0.4.3, replace only `EldenRingDLSS.addon64`. The NVIDIA files and ReShade 6.9.1 stay the same. Keep your INI files.
+- Remove old development commands from the add-on, including one that could end the game.
 - Super Resolution Auto requests K on RTX 20 and 30 and follows NVIDIA's per-mode recommendation
   on other GPUs. Retain existing explicit settings, including 0 for NVIDIA default. E remains an
   optional legacy CNN choice.
 - Select Ray Reconstruction models independently and show the active mode's NGX report when available.
   The driver can override either request. The foliage hint stays off for D and E.
 - Expose the existing Frame Generation UI recomposition request as a separate option. FG remains off by default.
-- Extend developer captures through RR output and presentation. Add a native HDR pattern check and
-  repeatable SR and RR timing sweeps.
+- Extend developer captures through RR output and presentation. Add a native HDR pattern check,
+  repeatable SR and RR timing sweeps and a recorder for one-frame flashes.
 
 ## 0.4.3 (2026-12-20)
 

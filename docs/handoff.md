@@ -1,6 +1,28 @@
 # Elden Ring DLSS handoff
 
-## Unreleased · model selection and HDR checks
+## 0.4.4 · packaged and tested, not released
+
+The package was tested on 2026-12-21 from its own zip: offline me3 profile, save copy, ReShade 6.9.1, game 1.17.2,
+RTX 5070 Ti. SHA-256 of `EldenRingDLSS-0.4.4.zip`: 1d72cb7a59caafa5179283077448f9f394fed7cb890e1c648c43246a314d22f2.
+Release that file, or repeat the checks after a rebuild. The project README and support guide still name 0.4.3; change
+them with the release.
+
+- **SR, 4K, RT off.** Six scales from 0.33 to 0.85, then 1.00. NGX reported the requested model for E, J, K, L and M. Auto gave K at
+  58% and above, M at 50% and L at 33% on this card. An unknown preset falls back to Auto. F9 saves both ways.
+- **RR, RT Maximum, 4K and 1080p.** NGX reported D, E and F as requested. Shadow and AO counters advanced once per frame
+  with zero failed or unmapped. `missing` was 0 at 4K and 1 at 1080p: the guard for a view that is still loading,
+  unchanged since 0.4.3. It stayed at 1 for 6,554 evaluations.
+- **FG.** Off, 2x, 4x, 6x and dynamic switch live; so does the UI recomposition request.
+- **Upgrade and HDR.** A 0.4.3 settings file works unchanged (`Preset=0` still follows NVIDIA) at 4K HDR10 with the separate
+  HDR add-on: DLAA, 67%, off and on. RR and FG were checked in SDR only.
+- **Stability.** Five launches, up to 30,000 frames, zero evaluation failures.
+- **Not covered:** other GPUs, combat and long sessions.
+- **High-FPS flashes: not reproduced.** `tools/flash_watch` recorded 30,151 frames in Stormfoot Catacombs and just
+  outside at 1080p SDR, 27,747 of them with FG on: standing, panning, walking, after scale changes, with preset L and with
+  RR. None was a whole-screen flash. The recorder sees only part of the generated frames (about half at 2x), and Mistwood
+  was not revisited, so this is not evidence of a fix.
+
+## 0.4.4 changes · model selection and HDR checks
 
 Read the [model comparison](../tools/dlss_bench/README.md) and [Summonwater controls](raytracing.md).
 SR Auto is -1. Leave 0 as the explicit SDK default to preserve existing settings. RR Auto stays 0.
@@ -11,7 +33,7 @@ stepping is still open. No new rate limit, history blend or brightness change wa
 
 Local regression suites passed 389 CPU, 391 installed executable, 859 NPC, 521 tree, 437 water and
 562 NGX checks (overlapping). The diagnostics ran in a separate offline profile. The normal install
-and public 0.4.3 package are unchanged. Retest the complete package before any release.
+and public 0.4.3 package are unchanged.
 
 ## 0.4.3 · 2026-12-20
 

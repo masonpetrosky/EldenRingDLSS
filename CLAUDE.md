@@ -11,8 +11,8 @@ docs below. This repository is public, so per-machine notes, player reports and 
   shadow and AO rays, Reflex and optional Frame Generation (FG).
 - Released: **0.4.3** (2026-12-20, tag `v0.4.3` at 8e02240) on GitHub and Nexus 11315. Needs ReShade 6.9.1 with full
   add-on support (API 21); ships DLSS 310.9.16. Tested on game 1.17.2 (`eldenring.exe` 2.7.2.0).
-- Unreleased on `main`: separate SR and RR model selection, the FG UI option, HDR pattern captures and timing sweeps
-  (`CHANGELOG.md`, "Unreleased"). The local suites passed; the complete package needs a retest before a release.
+- Ready but not released: **0.4.4** (separate SR and RR model selection, the FG UI option, old development commands
+  removed). The zip passed its in-game test on 2026-12-21 (`docs/handoff.md`, first section).
 
 ## Where to look
 
@@ -26,6 +26,7 @@ Search the long documents by heading and read only the section you need.
 | Ray tracing, RR, our ray generation shaders, GPU profile | `docs/raytracing.md` (40 KB) |
 | Settings, limits, building, installing | `README.md` |
 | SR and RR model timings | `tools/dlss_bench/README.md` |
+| Recording one-frame flashes, and what the recorder misses | `tools/flash_watch/README.md` |
 
 Code: `src/addon.cpp` holds the ReShade events and the frame flow; `dlss`, `render_scale`, `stretch`, `taa_jitter` do the
 upscaling; `wind*`, `tree_*`, `skin_motion`, `pre_lists` the motion vectors; `rt_*`, `rr_guides`, `ao_upscale` the ray
@@ -72,8 +73,9 @@ pwsh tools/package.ps1                                         # release zip in 
 
 ## Open
 
-1. Retest the unreleased build as a complete package, then release it.
-2. Brief dark flashes at high frame rates: no reliable reproducer, so claim no fix (`docs/support.md`).
+1. Release 0.4.4 (needs the owner's OK): the tested zip, the README and support guide's version lines, the changelog date.
+2. Brief dark flashes at high frame rates: no reliable reproducer, so claim no fix (`docs/support.md`). Record suspects with
+   `tools/flash_watch`; Mistwood is the next place to try.
 3. Shadows that step now and then at Summonwater Village, separate from the game's own static HDR dither grid (`docs/raytracing.md`).
 4. Waiting for affected systems: Proton startup (issue #1) and Proton FG, DSR on laptops, other loaders.
 5. The Limgrave forest measured 48.8 fps on 2026-10-21 (4K, 50%, ray tracing Maximum); our rays through foliage were the
