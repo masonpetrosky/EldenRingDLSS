@@ -17,7 +17,8 @@ MOST = 120  # frames
 
 def load(path):
     data = Path(path).read_bytes()
-    if data[:4] != b"LWT1":
+    version = data[:4]
+    if version not in (b"LWT1", b"LWT2"):
         raise SystemExit(f"{path}: not a lightwatch file")
     names, frames, draws, at = {}, [], [], 4
     try:
@@ -29,8 +30,12 @@ def load(path):
                 names[i] = data[at + 8:at + 8 + n].decode("ascii", "replace")
                 at += 8 + n
             elif kind == b"D":
-                i, late, count, instances, buffers = struct.unpack_from("<4IB", data, at)
-                at += 17
+                i, late, count, instances = struct.unpack_from("<4I", data, at)
+                at += 16
+                textures = struct.unpack_from("<8Q", data, at) if version == b"LWT2" else ()
+                at += 8 * len(textures)
+                buffers = data[at]
+                at += 1
                 constants = {}
                 for _ in range(buffers):
                     reg, state, size = struct.unpack_from("<2BH", data, at)
@@ -42,7 +47,7 @@ def load(path):
                         second = data[at:at + size]
                         at += size
                     constants[reg] = (state, first, second)
-                draws.append((i, late, count, instances, constants))
+                draws.append((i, late, count, instances, constants, textures))
             elif kind == b"F":
                 frame, time, *values = struct.unpack_from("<Qd5f", data, at)
                 at += 36
@@ -83,7 +88,7 @@ def main():
     counts = np.zeros((len(names), len(frames)), np.int32)
     changed = defaultdict(list)
     for f, (_, _, _, draws) in enumerate(frames):
-        for i, _, _, instances, constants in draws:
+        for i, _, _, instances, constants, _ in draws:
             counts[i, f] += max(instances, 1)
             for reg, (state, first, second) in constants.items():
                 if state == 1:

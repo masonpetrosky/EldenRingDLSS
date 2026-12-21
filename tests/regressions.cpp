@@ -86,7 +86,7 @@ void CheckLightWatch(const fs::path& path) {
       if (light == 1 && frame == 150) c.submitted[8] = 99;
       draws.push_back({"GXLightAcc_DPointLight", frame, 36, 1, {c}});
     }
-    draws.push_back({"ToneMap_Test", frame, 3, 1, {}});
+    draws.push_back({"ToneMap_Test", frame, 3, 1, {}, {7, 8}});
     watch.Submit(draws, frame);
     watch.EndFrame(frame, 1000.0 + frame / 100.0, {1, 2, 3, 4, 5});
   }
@@ -94,7 +94,7 @@ void CheckLightWatch(const fs::path& path) {
   Check(!watch.active() && status.rfind("stopped, 200 frames, 995 passes, 1 constants changed", 0) == 0, status.c_str());
   std::ifstream in(path, std::ios::binary);
   char magic[4] = {};
-  Check(in.read(magic, 4) && std::string_view(magic, 4) == "LWT1", "the recording must start with its mark");
+  Check(in.read(magic, 4) && std::string_view(magic, 4) == "LWT2", "the recording must start with its mark");
 }
 
 void CheckModelSelection() {  using namespace dlss_models;

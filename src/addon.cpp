@@ -1583,6 +1583,9 @@ void WatchLight(command_list* cmd_list, CmdData& data, bool compute, uint32_t co
   draw.instances = instances;
   if (erdlss::LightWatch::IsLight(draw.name)) {
     device* const dev = cmd_list->get_device();
+    if (!compute)
+      for (uint32_t reg = 0; reg < std::size(draw.textures); ++reg)
+        draw.textures[reg] = BoundResource(cmd_list, shader_stage::pixel, reg).handle;
     for (uint8_t reg = 0; reg < 14; ++reg) {
       buffer_range range = {};
       int at = 0;

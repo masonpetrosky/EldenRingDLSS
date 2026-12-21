@@ -36,6 +36,7 @@ struct LightDraw {
   uint64_t frame = 0;  // when it was recorded
   uint32_t count = 0, instances = 0;
   std::vector<LightConstants> constants;
+  uint64_t textures[8] = {};  // the resources bound to t0-t7 of a lighting pass
 };
 
 class LightWatch {
@@ -43,7 +44,10 @@ class LightWatch {
   static constexpr uint32_t kConstantBytes = 256;       // of each buffer
   static constexpr uint64_t kMaxBytes = 2ull << 30;     // the recording ends there
 
-  static bool IsLight(std::string_view name) { return name.find("Light") != std::string_view::npos; }
+  // The lights, and the local environment-map regions that give an area its surrounding light.
+  static bool IsLight(std::string_view name) {
+    return name.find("Light") != std::string_view::npos || name.find("EnvMap") != std::string_view::npos;
+  }
 
   bool active() const { return active_.load(std::memory_order_relaxed); }
 
@@ -55,7 +59,7 @@ class LightWatch {
     file_.open(path, std::ios::binary | std::ios::trunc);
     if (!file_) return false;
     names_.clear();
-    pending_.assign({'L', 'W', 'T', '1'});
+    pending_.assign({'L', 'W', 'T', '2'});
     written_ = frames_ = draws_ = changed_ = 0;
     active_ = true;
     return true;
@@ -84,6 +88,7 @@ class LightWatch {
       Put(static_cast<uint32_t>(frame - d.frame));
       Put(d.count);
       Put(d.instances);
+      Bytes(d.textures, sizeof(d.textures));
       Put(static_cast<uint8_t>(d.constants.size()));
       for (const LightConstants& c : d.constants) {
         // 0 the same at submission, 1 changed, 2 not readable again
