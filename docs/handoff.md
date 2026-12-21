@@ -128,7 +128,8 @@ quit normally; the game and me3 launcher are confirmed closed. The pre-startup i
 `build/audit/dev-before-fixes-20261012-125204`. First-session runtime log:
 `build/audit/in-game/ReShade-first-session.log`; startup-check log: `build/audit/in-game/ReShade-native-session.log`.
 Computer Use screenshot capture worked, but injected F9 and Escape did not register.
-Evidence is `build/audit/in-game-validation.txt` and `build/audit/in-game/`. RR processing
+Evidence is `build/audit/in-game-validation.txt` and `build/audit/in-game/` (notes, logs, settings and timings;
+the old builds and screenshots were deleted on 2026-12-21). RR processing
 now follows the enabled settings and successful evaluations, destroyed textures leave the caches, scale increases
 create enough input capacity, NPC bone windows are private to each command-list recording, object blur starts state
 tracking when enabled live, and the SDK fetch downloads its complete header set without GitHub CLI. Standalone
