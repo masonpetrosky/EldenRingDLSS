@@ -76,6 +76,10 @@ class FrameGeneration {
   void SetMode(int mode) {
     if (mode_.exchange(mode) != mode) ResetHistory();
   }
+  // The driver can override this option. Streamline exposes no effective preset in DLSSGState.
+  void SetUiRecomposition(bool enabled) {
+    if (ui_recomposition_.exchange(enabled) != enabled) ResetHistory();
+  }
   void ResetHistory() { scene_extent_ = 0; }
   int mode() const { return mode_.load(); }
   int max_multiplier() const { return static_cast<int>(max_generated_.load()) + 1; }
@@ -119,6 +123,8 @@ class FrameGeneration {
   std::wstring dir_, log_dir_;  // Streamline keeps pointers to its paths
   std::atomic<bool> loaded_{false};
   std::atomic<int> mode_{0};
+  std::atomic<bool> ui_recomposition_{true};
+  std::atomic<bool> applied_ui_{false};
   std::atomic<bool> reflex_{false};
   std::atomic<uint32_t> frame_{1};          // Streamline's frame index: advances after every present
   std::atomic<uint32_t> scene_frame_{0};    // the frame whose camera and depth were tagged

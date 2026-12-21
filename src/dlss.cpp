@@ -2,6 +2,9 @@
 
 #include "dlss.hpp"
 
+#include "dlss_models.hpp"
+#include "model_log.hpp"
+
 #include <reshade.hpp>
 
 #include <nvsdk_ngx.h>
@@ -73,8 +76,11 @@ const Mode& PickMode(float scale) {
 // One NGX instance per add-on. The callback may run on a worker and cannot take g_dlss_mutex.
 std::atomic<bool> g_invalid_descriptor{false};
 
+dlss_models::ModelLog g_model_log;
+
 void NVSDK_CONV OnNgxLog(const char* message, NVSDK_NGX_Logging_Level, NVSDK_NGX_Feature) {
   if (!message) return;
+  g_model_log.Observe(message);
   if (IsNgxDescriptorFailure(message) && g_invalid_descriptor.exchange(true)) return;
   std::string line = message;
   while (!line.empty() && (line.back() == '\n' || line.back() == '\r')) line.pop_back();
@@ -86,17 +92,9 @@ void NVSDK_CONV OnNgxLog(const char* message, NVSDK_NGX_Logging_Level, NVSDK_NGX
 
 }  // namespace
 
-// The SDK's defaults (nvsdk_ngx_defs.h, 310.x): M for Performance, L for Ultra Performance, K for the other modes.
-const char* DefaultPresetLetter(float scale) {
-  switch (PickMode(scale).value) {
-    case NVSDK_NGX_PerfQuality_Value_MaxPerf: return "M";
-    case NVSDK_NGX_PerfQuality_Value_UltraPerformance: return "L";
-    default: return "K";
-  }
-}
-
 bool Dlss::Init(ID3D12Device* device, const std::wstring& dll_dir, const std::wstring& log_dir) {
   device_ = device;
+  prefer_k_ = dlss_models::PreferK(device);
   const wchar_t* paths[] = {dll_dir.c_str()};
   NVSDK_NGX_FeatureCommonInfo info = {};
   info.PathListInfo.Path = paths;
@@ -169,7 +167,9 @@ bool Dlss::Create(ID3D12GraphicsCommandList* cmd, uint32_t width, uint32_t heigh
   ReleaseFeature();
   descriptor_failed_ = false;
   g_invalid_descriptor = false;
-  for (const Mode& m : kModes) NVSDK_NGX_Parameter_SetUI(params_, m.preset_hint, static_cast<unsigned>(preset));
+  const int model = ray_reconstruction ? dlss_models::RrSetting(preset) : dlss_models::SrHint(preset, prefer_k_);
+  if (!ray_reconstruction)
+    for (const Mode& m : kModes) NVSDK_NGX_Parameter_SetUI(params_, m.preset_hint, static_cast<unsigned>(model));
   // Ray Reconstruction's presets (0 default, 4 D, 5 E, 6 F) have their own hints.
   static const char* const kRrHints[] = {
       NVSDK_NGX_Parameter_RayReconstruction_Hint_Render_Preset_DLAA,
@@ -179,7 +179,7 @@ bool Dlss::Create(ID3D12GraphicsCommandList* cmd, uint32_t width, uint32_t heigh
       NVSDK_NGX_Parameter_RayReconstruction_Hint_Render_Preset_Performance,
       NVSDK_NGX_Parameter_RayReconstruction_Hint_Render_Preset_UltraPerformance};
   if (ray_reconstruction)
-    for (const char* hint : kRrHints) NVSDK_NGX_Parameter_SetUI(rr_params_, hint, static_cast<unsigned>(preset));
+    for (const char* hint : kRrHints) NVSDK_NGX_Parameter_SetUI(rr_params_, hint, static_cast<unsigned>(model));
 
   // The smallest render size the mode accepts; the feature is created for the size the game renders at, not the
   // mode's largest (that would make presets L and M cost a full-size input).
@@ -205,6 +205,7 @@ bool Dlss::Create(ID3D12GraphicsCommandList* cmd, uint32_t width, uint32_t heigh
   int flags = NVSDK_NGX_DLSS_Feature_Flags_MVLowRes | NVSDK_NGX_DLSS_Feature_Flags_DepthInverted;
   if (hdr) flags |= NVSDK_NGX_DLSS_Feature_Flags_IsHDR;
   NVSDK_NGX_Result result;
+  g_model_log.Begin(ray_reconstruction, mode.name);
   if (ray_reconstruction) {
     NVSDK_NGX_DLSSD_Create_Params create = {};
     create.InDenoiseMode = NVSDK_NGX_DLSS_Denoise_Mode_DLUnified;
@@ -228,6 +229,7 @@ bool Dlss::Create(ID3D12GraphicsCommandList* cmd, uint32_t width, uint32_t heigh
     if (hdr && auto_exposure) create.InFeatureCreateFlags |= NVSDK_NGX_DLSS_Feature_Flags_AutoExposure;
     result = NGX_D3D12_CREATE_DLSS_EXT(cmd, 1, 1, &feature_, params_, &create);
   }
+  const int reported = g_model_log.Finish();
   if (NVSDK_NGX_FAILED(result)) {
     feature_ = nullptr;
     status_ = "DLSS feature creation failed " + Hex(result);
@@ -243,19 +245,24 @@ bool Dlss::Create(ID3D12GraphicsCommandList* cmd, uint32_t width, uint32_t heigh
   hdr_ = hdr;
   auto_exposure_ = auto_exposure;
   rr_ = ray_reconstruction;
+  preset_ = preset;
   char text[192];
   if (ray_reconstruction)
     std::snprintf(text, sizeof(text), "running Ray Reconstruction %s (preset %d), render %ux%u, output %ux%u",
                   mode.name, preset, max_w, max_h, width, height);
   else
-    std::snprintf(text, sizeof(text), "running %s (preset %d), render %ux%u to %ux%u, output %ux%u (%s)",
+    std::snprintf(text, sizeof(text), "running %s (preset %d), input range %ux%u to %ux%u, output %ux%u (%s)",
                   mode.name, preset, min_w, min_h, max_w, max_h, width, height,
                   !hdr ? "after tonemapping" : auto_exposure ? "auto-exposure" : "game exposure");
+  reported_model_ = reported < 0 ? -reported : reported;
   status_ = text;
+  status_ += " [" + dlss_models::ModelStatus(ray_reconstruction, preset, model, reported) + "]";
   return true;
 }
 
 void Dlss::ReleaseFeature() {
+  reported_model_ = 0;
+  preset_ = 0;
   if (feature_ != nullptr) NVSDK_NGX_D3D12_ReleaseFeature(feature_);
   feature_ = nullptr;
   rr_ = false;

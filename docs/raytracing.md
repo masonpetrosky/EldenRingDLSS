@@ -3,6 +3,33 @@
 The user's goal: make Elden Ring's ray tracing a practical option instead of an extremely expensive one. Upscaling
 (stage 3) is the base for that. This note collects what is known and the plan (2026-10-10).
 
+## Summonwater Village · native HDR grid
+
+Track the fixed screen pattern and the report of uneven shadow motion separately. Compare
+the [model sweeps](../tools/dlss_bench/README.md) with still HDR views at 4K, FG off.
+In a development build, use `rrdump day` and run
+`python tools/check_rr_pattern.py shots/day --check-control` (NumPy, OpenCV). The tool uses
+the active input extent, the RR output before the copy back to the game, and the first presented
+back buffer after the RR list was submitted. Use the reference bounds only for this scene and
+format. Use a new capture name every time. Do not use presents from a burst as matched inputs.
+
+Nine three-stage captures included D, E and F, day and night. The native HDR composite adds a
+screen-position dither just before quantization. We confirmed the periods in the game's HDR
+BlendUI shader. They correspond to the phase of (171 × x + 231 × y) modulo 107, 97 and 67 for
+the three channels. Measure the first harmonic in low-detail pixels after subtracting a local
+blur. In both linear stages it was under 0.0023 of the residual standard deviation. The final
+PQ signal showed 0.295–0.320 of a 10-bit code, consistent with a sawtooth one code high.
+A separate TAA capture with the mod's DLSS and rays disabled also contained the pattern.
+Keep the dither to limit banding. This is evidence for the measured grid alone.
+
+A 2,400-frame interval showed 141.2 geometry refits per frame, zero skipped, one TLAS build and
+two ray dispatches per frame. Two 192-frame clips of a 112×53 shadow patch had no identical
+successive samples and no RMS step over 2.5 times that clip's median. Several of the largest
+changes in late clips aligned with rain streaks. Weather and time changed during testing and
+desktop clips cannot prove the game updates each light smoothly. For another report, match the
+time, weather, camera and shadow edge. Check a dry, static surface as a control and compare the
+raw visibility against the corresponding RR output before changing history or ray counts.
+
 ## 0.4.3 verification · 2026-12-20
 
 This section supersedes the older experiments below. The add-on no longer skips skinned or vegetation animation

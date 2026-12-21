@@ -37,6 +37,7 @@
 #include "dred.hpp"
 #include "drs_probe.hpp"
 #include "dlss.hpp"
+#include "dlss_models.hpp"
 #include "engine_resolution.hpp"
 #include "frame_generation.hpp"
 #include "hw_breakpoints.hpp"
@@ -145,6 +146,7 @@ struct __declspec(uuid("2b0f6a0e-6a47-4c2b-9d2a-5b3c6a1f9e11")) CmdData {
   bool signed_ = false;
   bool wind_coverage = false;
   bool has_taa = false;  // the TAA was recorded here
+  bool rr_dump = false;  // copy the back buffer at the first present after this RR output is submitted
   uint64_t guide_extent = 0, rr_extent = 0;  // scene size written / consumed by this list
   uint64_t first_target = 0;  // the texture the first draw drew into (part of the signature)
   int kind_state = -1;        // the kind's state (KindState) when the list was signed, for the logs
@@ -174,7 +176,7 @@ struct __declspec(uuid("2b0f6a0e-6a47-4c2b-9d2a-5b3c6a1f9e11")) CmdData {
 
 struct Config {
   std::atomic<bool> enabled{false};
-  int preset = 0;  // 0 = NGX default, which is preset K for DLAA
+  int preset = dlss_models::kAuto;
   // Share of the output size (per axis) the scene renders at while DLSS is on, through the engine's dynamic
   // resolution (render_scale.hpp); DLSS upscales the rest. 1 = DLAA.
   std::atomic<float> render_scale{1.0f};
@@ -221,6 +223,7 @@ struct Config {
   // DLSS Frame Generation (frame_generation.hpp): 0 off (Streamline is not loaded), 2 to 6 the frame multiplier, -1
   // dynamic. Loading Streamline is decided at startup; the multiplier can change while the game runs.
   int frame_generation = 0;
+  bool frame_generation_ui = true;
   bool allow_proton_fg = false;  // startup-only experimental opt-in
   // While upscaling, the water's screen-space reflections at the size the game uses at a 100% render scale
   // (water_ssr.hpp) instead of its share of it.
@@ -408,11 +411,13 @@ std::atomic<uint64_t> g_guide_late{0};  // TAA recorded on a different Present c
 std::atomic<bool> g_rr_active{false};
 std::atomic<uint64_t> g_rr_last_frame{0};
 std::atomic<float> g_rr_scale{1.0f};
-std::atomic<int> g_rr_preset{0};  // remote "rrpreset 0|4|5|6": NVIDIA's default (F), D, E (transformer) or F
+std::atomic<int> g_rr_preset{0};
+std::atomic<int> g_rr_model{0};  // Last successful RR creation. NGX may override the hint.
 // The frame of the last DispatchRays: Ray Reconstruction only runs while the game's ray tracing is on (without it
 // there is nothing to denoise and DLSS super resolution is cheaper).
 std::atomic<uint64_t> g_last_rays_frame{0};
-std::string g_rr_dump_name;  // remote "rrdump <name>": the next RR frame's guides and noisy color (under g_dump_mutex)
+std::string g_rr_dump_name;  // next RR inputs and output (under g_dump_mutex)
+std::atomic<bool> g_rr_dump_present{false};
 // The scene color the TAA reads (its SourceTex), for the pass log. (Not a rule for corrections: the game draws into it
 // again after the TAA.)
 std::atomic<uint64_t> g_taa_source{0};
@@ -748,7 +753,8 @@ void WriteFloat(const wchar_t* key, float value) {
 
 void LoadConfig() {
   g_config.enabled = ReadInt(L"Enabled", 0) != 0;
-  g_config.preset = ReadInt(L"Preset", 0);
+  g_config.preset = dlss_models::SrSetting(ReadInt(L"Preset", dlss_models::kAuto));
+  g_rr_preset = dlss_models::RrSetting(ReadInt(L"RayReconstructionPreset", 0));
   g_config.render_scale = std::clamp(ReadFloat(L"RenderScale", 1.0f), kMinRenderScale, 1.0f);
   g_config.toggle_key = ReadInt(L"ToggleKey", VK_F9);
   g_config.game_sharpening = ReadInt(L"GameSharpening", 0) != 0;
@@ -768,6 +774,8 @@ void LoadConfig() {
   g_config.object_blur = ReadInt(L"ObjectBlur", 0) != 0;
   g_config.reflex = ReadInt(L"Reflex", 0) != 0;
   const int frame_generation = ReadInt(L"FrameGeneration", 0);
+  g_config.frame_generation_ui = ReadInt(L"FrameGenerationUI", 1) != 0;
+  g_fg.SetUiRecomposition(g_config.frame_generation_ui);
   g_config.allow_proton_fg = ReadInt(L"AllowProtonFG", 0) == 1;
   g_config.frame_generation = frame_generation < 0 ? -1 : frame_generation < 2 ? 0 : std::min(frame_generation, 6);
   g_config.water_reflections = ReadInt(L"WaterReflections", 1) != 0;
@@ -786,6 +794,7 @@ void LoadConfig() {
 void SaveConfig() {
   WriteInt(L"Enabled", g_config.enabled);
   WriteInt(L"Preset", g_config.preset);
+  WriteInt(L"RayReconstructionPreset", g_rr_preset.load());
   WriteFloat(L"RenderScale", g_config.render_scale);
   WriteInt(L"ToggleKey", g_config.toggle_key);
   WriteInt(L"GameSharpening", g_config.game_sharpening);
@@ -805,6 +814,7 @@ void SaveConfig() {
   WriteInt(L"ObjectBlur", g_config.object_blur);
   WriteInt(L"Reflex", g_config.reflex);
   WriteInt(L"FrameGeneration", g_config.frame_generation);
+  WriteInt(L"FrameGenerationUI", g_config.frame_generation_ui ? 1 : 0);
   WriteInt(L"WaterReflections", g_config.water_reflections);
   WriteInt(L"RayReconstruction", g_config.ray_reconstruction);
   WriteInt(L"WindTreeCapacity", g_config.wind_tree_capacity);
@@ -1151,7 +1161,7 @@ std::string WriteDumps(command_queue* queue, bool rr) {
     g_device.load()->destroy_resource(r.buffer);
   }
   g_dumps.clear();
-  if (rr) return "saved " + std::to_string(saved) + " buffers (RR inputs, TAA depth and any mask diagnostics) as shots/" +
+  if (rr) return "saved " + std::to_string(saved) + " buffers (RR inputs, output, present and diagnostics) as shots/" +
                  g_dump_name + "_*.bin";
   return "saved " + std::to_string(frames) + " frames (" + std::to_string(stencils) + " with stencil, " +
          std::to_string(masks) + " with mask) as shots/" +
@@ -1186,23 +1196,23 @@ void CheckBurst(const std::string& name) {
                                      std::to_string(g_burst_frames.load()) + " frames");
 }
 
-// At present, while a burst runs: copies the final image through ReShade's immediate command list.
-void CopyFinalImage(effect_runtime* runtime) {
+// Copy through ReShade's immediate command list after the requested game list was submitted.
+void CopyFinalImage(effect_runtime* runtime, bool rr) {
   command_queue* const queue = runtime->get_command_queue();
   const resource back_buffer = runtime->get_current_back_buffer();
   {
     std::lock_guard lock(g_dump_mutex);
-    char suffix[16];
-    std::snprintf(suffix, sizeof(suffix), "_%02d", g_burst_frames.load() - g_burst_finals.load());
+    char suffix[32] = "_present";
+    if (!rr) std::snprintf(suffix, sizeof(suffix), "_final_%02d", g_burst_frames.load() - g_burst_finals.load());
     if (!CopyToReadback(queue->get_immediate_command_list(), back_buffer, g_frame.load(),
-                        g_dump_name + "_final" + suffix, resource_usage::present)) {
-      Log(reshade::log::level::error, "Could not create a readback buffer for the burst's final image.");
-      g_burst_finals = 0;
+                        g_dump_name + suffix, resource_usage::present)) {
+      Log(reshade::log::level::error, "Could not create a readback buffer for the final image.");
+      if (!rr) g_burst_finals = 0;
       return;
     }
   }
   queue->flush_immediate_command_list();
-  --g_burst_finals;
+  if (!rr) --g_burst_finals;
 }
 
 void DestroyMask(device* dev) {
@@ -2076,9 +2086,11 @@ bool ReplaceTaa(command_list* cmd_list, CmdData& data, const float screen[2]) {
   // then recreate at the exact dimensions the engine selected, including its rounding.
   const bool game_exposure = !want_rr && g_config.game_exposure && EnsureExposure(dev);
   const bool auto_exposure = !want_rr && !game_exposure;
+  const int preset = want_rr ? g_rr_preset.load() : g_config.preset;
   const uint32_t create_w = want_rr && render_settled ? in_width : FeatureRenderSize(width, in_width, g_config.render_scale);
   const uint32_t create_h = want_rr && render_settled ? in_height : FeatureRenderSize(height, in_height, g_config.render_scale);
-  if (g_dlss.has_feature() && (g_dlss.feature_rr() != want_rr || g_dlss.feature_width() != width ||
+  if (g_dlss.has_feature() && (g_dlss.feature_rr() != want_rr || g_dlss.feature_preset() != preset ||
+                               g_dlss.feature_width() != width ||
                                g_dlss.feature_height() != height ||
                                g_dlss.feature_scale() != g_config.render_scale || !g_dlss.feature_hdr() ||
                                g_dlss.feature_auto_exposure() != auto_exposure ||
@@ -2092,16 +2104,17 @@ bool ReplaceTaa(command_list* cmd_list, CmdData& data, const float screen[2]) {
   if (!g_dlss.has_feature()) {
     const bool created =
         g_dlss.Create(native, width, height, create_w, create_h, g_config.render_scale,
-                      want_rr ? g_rr_preset.load() : g_config.preset, true, auto_exposure, want_rr);
+                      preset, true, auto_exposure, want_rr);
     RestoreState(cmd_list, data);
     if (!created) {
       PauseDlss();
       Log(reshade::log::level::error, g_dlss.status() + ". Using game TAA. Toggle DLSS to retry.");
     } else {
+      g_rr_model = want_rr ? (g_dlss.reported_model() ? g_dlss.reported_model() : preset) : 0;
       g_scale_requested = g_frame.load();
       Log(reshade::log::level::info, "Created DLSS feature for render scale " +
                                          std::to_string(g_config.render_scale) + ", preset " +
-                                         std::to_string(g_config.preset) + ": " + g_dlss.status());
+                                         std::to_string(preset) + ": " + g_dlss.status());
     }
     g_reset = true;
     return false;  // DLSS takes over from the next frame
@@ -2129,12 +2142,13 @@ bool ReplaceTaa(command_list* cmd_list, CmdData& data, const float screen[2]) {
   in.motion = reinterpret_cast<ID3D12Resource*>(motion.handle);
   in.output = reinterpret_cast<ID3D12Resource*>(g_output.handle);
   in.exposure = game_exposure && !g_dlss.feature_rr() ? reinterpret_cast<ID3D12Resource*>(g_exposure.handle) : nullptr;
+  bool dump_rr_output = false;
   if (g_dlss.feature_rr()) {
     in.depth = g_rr_guides.depth();
     in.normal_roughness = g_rr_guides.normal_roughness();
     in.diffuse_albedo = g_rr_guides.diffuse_albedo();
     in.specular_albedo = g_rr_guides.specular_albedo();
-    const float hint = FoliageStrength(g_config.rr_foliage.load(), g_rr_preset.load());
+    const float hint = FoliageStrength(g_config.rr_foliage.load(), g_rr_model.load());
     if (hint > 0 && data.wind_coverage &&
         g_foliage.EnsureHint(dev, in_width, in_height, [](resource r) { g_retired.push_back({r, g_frame.load()}); })) {
       const resource stencil = BoundResource(cmd_list, shader_stage::pixel, 5);
@@ -2172,6 +2186,7 @@ bool ReplaceTaa(command_list* cmd_list, CmdData& data, const float screen[2]) {
                               std::to_string(frame) + " " + std::to_string(g_guides_frame.load()) + " " +
                               (in.responsivity ? std::to_string(hint) : "0");
       }
+      dump_rr_output = true;
       g_rr_dump_name.clear();
     }
   }
@@ -2207,6 +2222,11 @@ bool ReplaceTaa(command_list* cmd_list, CmdData& data, const float screen[2]) {
   rr_evaluation.Complete(g_dlss.feature_rr());
   if (g_dlss.feature_rr()) {
     data.rr_extent = GuideExtent(in_width, in_height);
+    if (dump_rr_output) {
+      std::lock_guard dump_lock(g_dump_mutex);
+      data.rr_dump = CopyToReadback(cmd_list, g_output, g_dump_start, g_dump_name + "_output",
+                                    resource_usage::unordered_access);
+    }
     if (g_guides_frame.load() != g_frame.load()) ++g_guide_late;
   }
 
@@ -2270,6 +2290,7 @@ void FinishUpscale(command_list* cmd_list, CmdData& data) {
   auto* const native = reinterpret_cast<ID3D12GraphicsCommandList*>(cmd_list->get_native());
   if (!EnsureOutput(dev, width, height, sd.texture.format)) return;
   if (g_dlss.has_feature() && (g_dlss.feature_width() != width || g_dlss.feature_height() != height ||
+                               g_dlss.feature_preset() != g_config.preset ||
                                g_dlss.feature_scale() != g_config.render_scale || g_dlss.feature_hdr())) {
     g_recreate = true;
     return;
@@ -2285,6 +2306,7 @@ void FinishUpscale(command_list* cmd_list, CmdData& data) {
       PauseDlss();
       Log(reshade::log::level::error, g_dlss.status() + ". Using game TAA. Toggle DLSS to retry.");
     } else {
+      g_rr_model = 0;
       g_scale_requested = g_frame.load();
       Log(reshade::log::level::info, "Created DLSS feature for render scale " +
                                          std::to_string(g_config.render_scale) + ", preset " +
@@ -2551,6 +2573,7 @@ void OnDestroyDevice(device* dev) {
     g_dumps.clear();
     g_dump_remaining = 0;
     g_rr_dump_name.clear();
+    g_rr_dump_present = false;
   }
   if (g_exposure_upload != 0) {
     dev->unmap_buffer_region(g_exposure_upload);
@@ -3817,7 +3840,7 @@ void MergeWind(command_list* cmd_list, const CmdData& data) {
 // Return a second render target for the motion resolve only when the native-size
 // RR pass can use it. Any failure leaves the regular wind path intact.
 D3D12_CPU_DESCRIPTOR_HANDLE PrepareFoliage(command_list* cmd, uint32_t& width, uint32_t& height) {
-  if (FoliageStrength(g_config.rr_foliage.load(), g_rr_preset.load()) <= 0 || !RrProcessingActive() ||
+  if (FoliageStrength(g_config.rr_foliage.load(), g_rr_model.load()) <= 0 || !RrProcessingActive() ||
       !g_config.wind_trees || !g_config.wind_motion)
     return {};
   std::lock_guard lock(g_dlss_mutex);
@@ -4184,6 +4207,11 @@ void OnExecuteCommandList(command_queue* queue, command_list* cmd_list) {
   else
     g_reflex.OnSubmit();
   auto* const data = cmd_list->get_private_data<CmdData>();
+  // Recording can run ahead of presentation. Arm only once the list with these inputs is submitted.
+  if (data != nullptr && data->rr_dump) {
+    data->rr_dump = false;
+    g_rr_dump_present = true;
+  }
   if (data != nullptr && (data->guide_extent || data->has_taa) && !g_guide_submissions.Submit(*data, g_frame.load())) {
     // The list is closed. Reset history and keep the game denoisers for the next frame.
     g_rr_active = false;
@@ -5978,7 +6006,8 @@ void OnReshadePresent(effect_runtime* runtime) {
   if (g_config.npc_motion && g_wind_ready.load() && !g_skin.ready() && !g_skin_failed.load()) StartSkin();
   static std::string dump_request;  // the pending "mv" command, answered once its frames are saved
   static std::string burst_request;  // the armed "burst" command, pending as a dump once it fires
-  if (g_burst_finals.load() > 0) CopyFinalImage(runtime);
+  if (g_burst_finals.load() > 0) CopyFinalImage(runtime, false);
+  if (g_rr_dump_present.load() && g_rr_dump_present.exchange(false)) CopyFinalImage(runtime, true);
   if (g_burst_fired.exchange(false)) {
     dump_request = burst_request;
     burst_request.clear();
@@ -6050,8 +6079,8 @@ void OnReshadePresent(effect_runtime* runtime) {
       std::lock_guard lock(g_dump_mutex);
       if (g_dump_remaining.load() > 0 && frame > g_dump_start + 600) g_dump_remaining = 0;  // no TAA (menu?)
       if (!g_rr_dump_name.empty() && frame > g_dump_start + 240) g_rr_dump_name.clear();
-      done = g_rr_dump_name.empty() && g_dump_remaining.load() == 0 && g_burst_finals.load() == 0 &&
-             frame > g_dump_last + 3;
+      done = g_rr_dump_name.empty() && !g_rr_dump_present.load() && g_dump_remaining.load() == 0 &&
+             g_burst_finals.load() == 0 && frame > g_dump_last + 3;
     }
     if (done) {
       FinishRemote(dump_request, WriteDumps(runtime->get_command_queue(), dump_request.rfind("rrdump ", 0) == 0));
@@ -6140,8 +6169,11 @@ void OnReshadePresent(effect_runtime* runtime) {
   } else if (command == "strength") {
     g_config.sharpen_strength = std::strtof(arg.c_str(), nullptr);
   } else if (command == "preset") {
-    g_config.preset = std::atoi(arg.c_str());
-    g_recreate = true;
+    if (!arg.empty()) {
+      g_config.preset = dlss_models::SrSetting(std::atoi(arg.c_str()));
+      if (!RrProcessingActive()) g_recreate = true;
+    }
+    result = "SR preset " + std::to_string(g_config.preset) + ", " + DlssStatus();
   } else if (command == "wind") {
     g_config.wind_motion = arg == "on";
   } else if (command == "windstats") {
@@ -6262,6 +6294,14 @@ void OnReshadePresent(effect_runtime* runtime) {
     result = g_fg.loaded()    ? "through Streamline: " + g_fg.status()
              : g_nvidia_ready ? g_reflex.SleepStatus()
                               : DlssStatus();
+  } else if (command == "fgui") {
+    if (arg == "on" || arg == "off") {
+      g_config.frame_generation_ui = arg == "on";
+      g_fg.SetUiRecomposition(g_config.frame_generation_ui);
+      SaveConfig();
+    }
+    result = std::string("UI recomposition requested ") + (g_config.frame_generation_ui ? "on" : "off") +
+             ", " + g_fg.status();
   } else if (command == "fg") {  // "fg" alone reports; "fg 0|2-6|dynamic" switches (and saves)
     if (!arg.empty()) {
       const int mode = arg == "dynamic" ? -1 : std::atoi(arg.c_str());
@@ -6449,8 +6489,8 @@ void OnReshadePresent(effect_runtime* runtime) {
   } else if (command == "rrraw" || command == "rrpreset") {
     if (command == "rrraw" && !arg.empty()) g_rr_raw_mode = arg == "none" ? 0 : arg == "all" ? 2 : 1;
     if (command == "rrpreset" && !arg.empty()) {
-      g_rr_preset = std::atoi(arg.c_str());
-      g_recreate = true;
+      g_rr_preset = dlss_models::RrSetting(std::atoi(arg.c_str()));
+      if (RrProcessingActive()) g_recreate = true;
     }
     static const char* const kRaw[3] = {"none", "shadows", "all"};
     result = std::string("raw ") + kRaw[std::clamp(g_rr_raw_mode.load(), 0, 2)] + " (stochastic AO upscales " +
@@ -6597,6 +6637,14 @@ void FrameGenerationOverlay() {
                         "depth, motion and the frame without the UI. RTX 40 or 50 series; more than 2x needs an RTX 50. "
                         "Needs hardware-accelerated GPU scheduling (Windows graphics settings), and turns Reflex on. "
                         "Loads when the game starts: switching it on from off takes effect at the next start.");
+  if (g_config.frame_generation != 0) {
+    if (ImGui::Checkbox("Frame generation UI recomposition (request B)", &g_config.frame_generation_ui)) {
+      g_fg.SetUiRecomposition(g_config.frame_generation_ui);
+      SaveConfig();
+    }
+    ImGui::SetItemTooltip("Use the HUD-free scene and UI alpha to keep static HUD elements clear on generated frames.\n"
+                          "Uses extra GPU time and memory. The NVIDIA app can override this request.");
+  }
   if (loaded && g_config.frame_generation < 0 && !dynamic)
     ImGui::TextUnformatted("  Dynamic MFG unavailable. Generation is off. Select a fixed multiplier to try it.");
   else if (loaded)
@@ -6647,7 +6695,16 @@ void OnOverlay(effect_runtime* runtime) {
       state = CustomRaysRecent() ? "  running, with the add-on's rays"
                                  : "  running, waiting for the add-on's shadow output";
     ImGui::TextUnformatted(state);
+    int rr_index = dlss_models::RrIndex(g_rr_preset.load());
+    if (ImGui::Combo("Ray Reconstruction preset", &rr_index, dlss_models::kRrNames, dlss_models::kRrCount)) {
+      g_rr_preset = dlss_models::kRrChoices[rr_index];
+      if (rr_running) g_recreate = true;
+      SaveConfig();
+    }
+    ImGui::SetItemTooltip("%s", dlss_models::kRrHelp);
     if (g_config.wind_motion && g_config.wind_trees) {
+      const int model = rr_running ? g_rr_model.load() : g_rr_preset.load();
+      ImGui::BeginDisabled(model != 0 && model != 6);
       float strength = g_config.rr_foliage.load();
       if (ImGui::SliderFloat("RR foliage stability", &strength, 0.0f, 1.0f, "%.2f", ImGuiSliderFlags_AlwaysClamp)) {
         g_config.rr_foliage = FoliageStrength(strength, 0);
@@ -6656,31 +6713,22 @@ void OnOverlay(effect_runtime* runtime) {
       ImGui::SetItemTooltip("Ask Ray Reconstruction to reduce shimmer on slowly moving leaves. Lower this if leaves "
                             "look soft or leave trails. 0 turns the hint off. Requires RR preset F and tree motion "
                             "vectors. Does not change how often trees or shadows update.");
+      ImGui::EndDisabled();
     }
   } else if (DlssEnabled() && g_nvidia_ready && g_dlss.rr_available() && RayTracingActive()) {
     ImGui::TextUnformatted("  recommended: the game's ray tracing is on");
   }
 
-  // NVIDIA's default depends on the mode the render scale maps to.
-  char default_name[16];
-  std::snprintf(default_name, sizeof(default_name), "Default (%s)",
-                erdlss::DefaultPresetLetter(g_config.render_scale));
-  const char* const preset_names[] = {default_name, "E (older CNN model, lightest)", "J", "K", "L", "M"};
-  static const int kPresetValues[] = {0, 5, 10, 11, 12, 13};
-  constexpr int kPresetCount = 6;
-  int index = 0;
-  for (int i = 0; i < kPresetCount; ++i)
-    if (kPresetValues[i] == g_config.preset) index = i;
-  if (ImGui::Combo("Preset", &index, preset_names, kPresetCount)) {
-    g_config.preset = kPresetValues[index];
+  int sr_index = dlss_models::SrIndex(g_config.preset);
+  ImGui::BeginDisabled(rr_running);
+  if (ImGui::Combo("Super Resolution preset", &sr_index, dlss_models::kSrNames, dlss_models::kSrCount)) {
+    g_config.preset = dlss_models::kSrChoices[sr_index];
     g_recreate = true;
     SaveConfig();
   }
-  ImGui::SetItemTooltip("K: transformer model, NVIDIA's default for DLAA, Quality and Balanced.\n"
-                        "M and L: newer transformer models, NVIDIA's defaults for Performance and Ultra Performance.\n"
-                        "They cost more than K, much more on RTX 20 and 30 cards (NVIDIA recommends K there).\n"
-                        "E: the older CNN model, about half of K's cost.");
-  if (rr_running) ImGui::TextUnformatted("  not used while Ray Reconstruction runs (it has its own model)");
+  ImGui::EndDisabled();
+  ImGui::SetItemTooltip("%s", dlss_models::kSrHelp);
+  if (rr_running) ImGui::TextUnformatted("  Super Resolution is inactive while Ray Reconstruction runs.");
   // Applied on release: every change recreates the DLSS feature.
   static int scale_percent = 0;
   if (!ImGui::IsAnyItemActive()) scale_percent = static_cast<int>(std::lround(g_config.render_scale * 100.0f));

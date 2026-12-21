@@ -1,5 +1,18 @@
 # Elden Ring DLSS handoff
 
+## Unreleased · model selection and HDR checks
+
+Read the [model comparison](../tools/dlss_bench/README.md) and [Summonwater controls](raytracing.md).
+SR Auto is -1. Leave 0 as the explicit SDK default to preserve existing settings. RR Auto stays 0.
+Use independent controls for the UI request and FG mode. Record the actual NGX model for the active
+mode where available. The overlay should distinguish a request, a report and a driver override.
+A fixed grid in the water was measurable in the native HDR composite. The user's intermittent shadow
+stepping is still open. No new rate limit, history blend or brightness change was introduced.
+
+Local regression suites passed 389 CPU, 391 installed executable, 859 NPC, 521 tree, 437 water and
+562 NGX checks (overlapping). The diagnostics ran in a separate offline profile. The normal install
+and public 0.4.3 package are unchanged. Retest the complete package before any release.
+
 ## 0.4.3 · 2026-12-20
 
 Use the [upgrade guide](support.md) and [RR capture protocol](raytracing.md). Older notes below describe previous builds.

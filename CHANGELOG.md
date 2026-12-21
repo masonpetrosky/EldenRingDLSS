@@ -1,5 +1,16 @@
 # Changelog
 
+## Unreleased
+
+- Super Resolution Auto requests K on RTX 20 and 30 and follows NVIDIA's per-mode recommendation
+  on other GPUs. Retain existing explicit settings, including 0 for NVIDIA default. E remains an
+  optional legacy CNN choice.
+- Select Ray Reconstruction models independently and show the active mode's NGX report when available.
+  The driver can override either request. The foliage hint stays off for D and E.
+- Expose the existing Frame Generation UI recomposition request as a separate option. FG remains off by default.
+- Extend developer captures through RR output and presentation. Add a native HDR pattern check and
+  repeatable SR and RR timing sweeps.
+
 ## 0.4.3 (2026-12-20)
 
 - Use **[ReShade 6.9.1 with full add-on support](https://reshade.me/)**. Upgrade 6.9.0 as well as

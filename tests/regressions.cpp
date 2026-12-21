@@ -2,6 +2,7 @@
 // these checks on the actual helpers without exporting a test-only interface from the addon.
 // SPDX-License-Identifier: MIT
 #include "../src/addon.cpp"
+#include "../src/model_log.hpp"
 
 #include <DirectXPackedVector.h>
 #include <dxgi1_6.h>
@@ -64,6 +65,39 @@ void CheckWeatherParticles() {
       Check(!WeatherViewport(data, vp, sc, width, height), "preserve the engine's native path");
     }
   }
+}
+
+void CheckModelSelection() {
+  using namespace dlss_models;
+  for (auto name : {L"NVIDIA GeForce RTX 2060 SUPER", L"NVIDIA GeForce RTX 3080 Ti Laptop GPU", L"rtx 3060",
+                    L"NVIDIA RTX A4000", L"NVIDIA RTX A500 Laptop GPU", L"NVIDIA TITAN RTX", L"Quadro RTX 6000"})
+    Check(PreferK(0x10de, name), "prefer SR K on older RTX adapters");
+  for (auto name : {L"GeForce RTX 4090", L"RTX 5070 Ti", L"RTX 2000 Ada Generation", L"RTX PRO 2000 Blackwell",
+                    L"RTX 6000 Ada Generation", L"Unknown", L"", L"RTX 30", L"GTX 2080"})
+    Check(!PreferK(0x10de, name), "use the SDK choice without positive pre-Ada identification");
+  Check(!PreferK(0x1002, L"RTX 3060") && !PreferK(nullptr), "skip missing and non-NVIDIA devices");
+  Check(SrHint(kAuto, true) == kK && SrHint(kAuto, false) == kSdk, "Auto adjusts SR only");
+  for (int m : kSrChoices) {
+    Check(kSrChoices[SrIndex(m)] == m, "SR combo round-trip");
+    if (m != kAuto) Check(SrHint(m, true) == m && SrHint(m, false) == m, "explicit SR overrides Auto");
+  }
+  for (int m : kRrChoices)
+    Check(RrSetting(m) == m && kRrChoices[RrIndex(m)] == m, "RR combo round-trip");
+  Check(SrSetting(4) == kAuto && SrSetting(6) == kAuto && RrSetting(11) == kSdk && RrSetting(-1) == kSdk,
+        "invalid presets do not leak across features");
+  ModelLog log;
+  log.Begin(false, "Performance");
+  log.Observe("NgxRayReconstruction:: (Perf) Using Default Overriden Preset Preset_D");
+  log.Observe("NgxDltss:: (DLAA) App hint Preset K");
+  log.Observe("NgxDltss:: (Perf) App hint Preset M\n");
+  Check(log.Finish() == 13, "report only the active feature and quality mode");
+  log.Begin(true, "Ultra Performance");
+  log.Observe("NgxRayReconstruction:: (UltraPerf) Using Default Overriden Preset Preset_D");
+  log.Observe("NgxRayReconstruction:: (UltraPerf) Using DRS Overridden Preset Preset_F\r\n");
+  Check(log.Finish() == -6, "show a driver override even if the app hint also appeared");
+  log.Begin(false, "Quality");
+  log.Observe("NgxDltss:: (Quality) Preset K (ignored)");
+  Check(log.Finish() == 0 && ModelStatus(false, -1, 0, 0) == "SR Auto, NVIDIA default", "do not guess at missing data");
 }
 
 void CheckRestBlur() {
@@ -357,12 +391,15 @@ void CheckGpuWrappers(const std::wstring& sdk_dir) {
   Check(initialized, dlss.status().c_str());
   Check(dlss.rr_available(), "Ray Reconstruction must be available for the GPU checks");
   uint64_t submitted = 0;
-  for (const float scale : {0.67f, 0.85f, 0.80f, 0.99f, 1.0f}) {
+  struct ModelCase { float scale; int sr, rr; };
+  for (const auto [scale, sr_choice, rr_choice] :
+       {ModelCase{0.67f, 13, 0}, {0.85f, 13, 4}, {0.80f, 13, 5}, {0.99f, 13, 6},
+        {1.0f, 13, 0}, {1.0f, -1, 6}, {0.50f, -1, 4}, {0.50f, 11, 6}}) {
     for (const bool rr : {false, true}) {
       if (submitted)
         Check(SUCCEEDED(allocator->Reset()) && SUCCEEDED(list->Reset(allocator.Get(), nullptr)), "reset creation list");
       const bool created = dlss.Create(list.Get(), 3840, 2160, FeatureRenderSize(3840, 1920, scale),
-                                      FeatureRenderSize(2160, 1080, scale), scale, rr ? 0 : 13, true, false, rr);
+                                      FeatureRenderSize(2160, 1080, scale), scale, rr ? rr_choice : sr_choice, true, false, rr);
       std::printf("%.2f %s: %s\n", scale, rr ? "RR" : "SR", dlss.status().c_str());
       Check(created, dlss.status().c_str());
       if (rr) {
@@ -937,6 +974,7 @@ void CheckGameExe(const std::wstring& path) {
 
 int wmain(int argc, wchar_t** argv) {
   try {
+    CheckModelSelection();
     CheckRestBlur();
     CheckWeatherParticles();
     CheckRrTransitions();

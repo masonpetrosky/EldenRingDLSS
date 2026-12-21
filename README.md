@@ -58,8 +58,10 @@ bushes and 0.3-0.4 ms for characters at 4K and 50% (`-Round mvcost`), and about 
 ## Features
 
 - **DLSS at the TAA**, before tonemapping, with HDR input and the game's exposure (NVIDIA's recommended placement).
-  Presets selectable (K, M, L, J, and E, the older CNN model at about half of K's cost). F9 toggles between DLSS and
-  the game's TAA.
+  F9 toggles between DLSS and the game's TAA. In the source build, Super Resolution Auto prefers K on
+  RTX 20 and 30. Other cards use NVIDIA's default. DLSS 310.9.16 selects K at native, Quality and Balanced,
+  M at Performance and L at Ultra Performance. E is a deprecated CNN option. See the
+  [preset measurements](tools/dlss_bench/README.md). Ray Reconstruction has separate models.
 - **Upscaling** through the engine's dynamic resolution scale (`RenderScale`, e.g. 0.50 = Performance, 0.58 =
   Balanced, 0.67 = Quality). Everything after the TAA was queued by the engine at the render size; the add-on
   corrects those passes per draw (viewports, scissors, resolution constants), stretches the render-size inputs they
@@ -81,7 +83,8 @@ bushes and 0.3-0.4 ms for characters at 4K and 50% (`-Round mvcost`), and about 
 - **NVIDIA Reflex** (experimental): the driver's low-latency mode, with the sleep injected at the present.
 - **DLSS Frame Generation** (experimental, `FrameGeneration`, also in the overlay): DLSS-G through NVIDIA Streamline
   shows generated frames between the game's own, made from the game's depth and camera, the add-on's motion vectors
-  and the frame without its HUD (taken at the game's final UI composite), so the HUD stays sharp. 2x on RTX 40 cards,
+  and the frame without its HUD (taken at the game's final UI composite). The UI recomposition option requests
+  separate HUD processing. The driver controls the final model. 2x on RTX 40 cards,
   up to 6x or dynamic on RTX 50 cards; Streamline's Reflex runs with it. At a castle courtyard in 4K at 50% with Ray
   Reconstruction on an RTX 5070 Ti: 70 fps off, 120 at 2x, 168 at 3x, 208 at 4x, evenly paced.
 - **Tree shadows** now follow each rendered frame. Older builds sometimes held distant foliage in the
@@ -190,7 +193,9 @@ documents each key.
 | Key | Default | Meaning |
 | --- | --- | --- |
 | `Enabled` | 0 | DLSS on (1) or the game's TAA (0). F9 toggles it and saves it. |
-| `Preset` | 0 | DLSS preset: 0 = NVIDIA's default for the mode, 5 = E, 10 = J, 11 = K, 12 = L, 13 = M. |
+| `Preset` | -1 | Super Resolution only. -1 = Auto, 0 = NVIDIA default, 5 = legacy E, 10 = J, 11 = K, 12 = L, 13 = M. Existing 0 settings keep their meaning. |
+| `RayReconstructionPreset` | 0 | RR only. 0 = NVIDIA default (F on 310.9.16), 4 = D, 5 = E, 6 = F. |
+| `FrameGenerationUI` | 1 | Request UI recomposition while Frame Generation is active. This does not enable Frame Generation. |
 | `RenderScale` | 1.0 | Render size per axis. Use 0.50, 0.58, 0.67 or a custom value like 0.85. Above 0.67, Quality keeps the requested input size up to native DLAA. Restart to match the texture mip bias. |
 | `GameExposure` | 1 | Give DLSS the game's exposure instead of DLSS's auto-exposure. |
 | `GameSharpening` | 0 | Run the game's TAA sharpening on the DLSS output (`SharpenStrength`). |
@@ -249,7 +254,7 @@ hooks, remote control), `src/dlss.*` (NGX wrapper, SR and RR), `src/render_scale
 - `tools/rdc_*.py`: RenderDoc 1.46 scripts (run with `qrenderdoc.exe --python`) to list passes, constants, bindings,
   ray tracing calls and readers of a resource in a capture.
 - `tools/ghidra/`: headless Ghidra queries (decompile, cross references) against an analyzed `eldenring.exe`.
-- `tools/dlss_bench/`: times DLSS SR and RR outside the game.
+- [`tools/dlss_bench/`](tools/dlss_bench/README.md) times DLSS SR and RR outside the game and checks NGX preset selection.
 - `tools/fg_smoke/`: frame generation outside the game: a window with a turning camera and a HUD box, with Streamline
   set up exactly like the add-on's and DLSS beside it.
 

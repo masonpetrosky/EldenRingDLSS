@@ -887,15 +887,17 @@ void FrameGeneration::EndUi(ID3D12GraphicsCommandList* cmd, ID3D12Resource* ui, 
 }
 
 void FrameGeneration::ApplyMode(int effective) {
-  if (effective == applied_mode_.load()) return;
+  const bool ui = ui_recomposition_.load();
+  if (effective == applied_mode_.load() && ui == applied_ui_.load()) return;
   sl::DLSSGOptions options;
   options.mode = effective == 0 ? sl::DLSSGMode::eOff : effective < 0 ? sl::DLSSGMode::eDynamic : sl::DLSSGMode::eOn;
   options.numFramesToGenerate = effective > 0 ? static_cast<uint32_t>(effective - 1) : 1;
   options.flags = sl::DLSSGFlags::eRetainResourcesWhenOff;
-  options.enableUserInterfaceRecomposition = sl::Boolean::eTrue;
+  options.enableUserInterfaceRecomposition = ui ? sl::Boolean::eTrue : sl::Boolean::eFalse;
   const sl::Result r = g_sl.dlssg_options(kViewport, options);
   if (r == sl::Result::eOk) {
     applied_mode_ = effective;
+    applied_ui_ = ui;
   } else {
     static std::atomic<bool> logged{false};
     if (!logged.exchange(true)) Log(2, "Frame generation: DLSS-G refused its options (" + ResultText(r) + ").");
@@ -979,10 +981,11 @@ void FrameGeneration::AfterPresent() {
       char text[256];
       std::snprintf(text, sizeof(text),
                     "%s, %u frames shown per rendered frame, up to %ux%s, status 0x%x; inputs in the last %u frames: "
-                    "scene %u, UI %u",
+                    "scene %u, UI %u, UI recomposition request %s",
                     applied_mode_ == 0 ? "not generating" : "generating", state.numFramesActuallyPresented,
                     state.numFramesToGenerateMax + 1, dynamic_supported_.load() ? " (dynamic available)" : "",
-                    static_cast<unsigned>(state.status), window_frames_, window_scene_, window_ui_);
+                    static_cast<unsigned>(state.status), window_frames_, window_scene_, window_ui_,
+                    applied_ui_ ? "on" : "off");
       window_frames_ = window_scene_ = window_ui_ = 0;
       // In the log at the start, whenever DLSS-G's status changes, and every 3000 frames.
       static uint32_t logged_status = ~0u;

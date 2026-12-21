@@ -2,7 +2,9 @@
 // feature is created for), a few hundred evaluations each with GPU timestamps. Shows how the creation size affects
 // the cost (DLSS programming guide 310.6, section 3.2.2.1: presets L and M cost what their creation size costs).
 //
-// usage: dlss_bench.exe <folder with nvngx_dlss.dll> [output width] [output height] [rr]
+// usage: dlss_bench.exe <folder with nvngx_dlss.dll> [width height [sr|rr [--matrix|--legacy [--reverse]]]]
+// --matrix compares fixed allocations, writing CSV to stdout and NGX preset diagnostics to stderr.
+// --legacy probes the deprecated SR E/F requests with K as a control. Check the reported letters.
 // "rr" times DLSS Ray Reconstruction (nvngx_dlssd.dll) instead, with dummy guide buffers.
 // SPDX-License-Identifier: MIT
 
@@ -19,7 +21,9 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cwchar>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace {
@@ -48,7 +52,7 @@ void Submit() {
   g_queue->ExecuteCommandLists(1, lists);
   Check(g_queue->Signal(g_fence, ++g_fence_value), "Signal");
   Check(g_fence->SetEventOnCompletion(g_fence_value, g_event), "SetEventOnCompletion");
-  WaitForSingleObject(g_event, INFINITE);
+  Check(WaitForSingleObject(g_event, 30000) == WAIT_OBJECT_0 ? S_OK : E_FAIL, "GPU fence wait");
   Check(g_alloc->Reset(), "Reset allocator");
   Check(g_list->Reset(g_alloc, nullptr), "Reset list");
 }
@@ -88,18 +92,76 @@ struct Case {
   UINT create_w, create_h;  // the size the feature is created for
 };
 
+// Keep the legacy maximum-allocation controls separate from the cross-preset sweep.
+// Use one fixed size per mode in the matrix, with the same 4-pixel rounding as the game.
+std::vector<Case> Matrix(UINT width, UINT height, bool rr, bool reverse, bool legacy = false) {
+  const auto share = [](float s, UINT size) { return 4 * static_cast<UINT>(std::floor(size * s / 4 + 0.5f)); };
+  std::vector<Case> cases;
+  const auto add = [&](const char* mode, NVSDK_NGX_PerfQuality_Value quality, float scale) {
+    const UINT w = scale == 1.0f ? width : share(scale, width);
+    const UINT h = scale == 1.0f ? height : share(scale, height);
+    if (rr) {
+      for (int preset : {0, 4, 5, 6}) cases.push_back({mode, quality, preset, w, h, w, h});
+    } else if (legacy) {
+      for (int preset : {5, 6, 11}) cases.push_back({mode, quality, preset, w, h, w, h});
+    } else {
+      for (int preset : {0, 10, 11, 12, 13}) cases.push_back({mode, quality, preset, w, h, w, h});
+    }
+  };
+  add("DLAA", NVSDK_NGX_PerfQuality_Value_DLAA, 1.0f);
+  add("Quality", NVSDK_NGX_PerfQuality_Value_MaxQuality, 0.67f);
+  add("Balanced", NVSDK_NGX_PerfQuality_Value_Balanced, 0.58f);
+  add("Performance", NVSDK_NGX_PerfQuality_Value_MaxPerf, 0.5f);
+  add("UltraPerf", NVSDK_NGX_PerfQuality_Value_UltraPerformance, 1.0f / 3.0f);
+  if (reverse) std::reverse(cases.begin(), cases.end());
+  return cases;
+}
+
+// Preserve NVIDIA's distinction between the requested hints and a driver override. Record
+// the original runtime evidence on stderr, independently of the GPU timings on stdout.
+void NVSDK_CONV TracePreset(const char* message, NVSDK_NGX_Logging_Level, NVSDK_NGX_Feature) {
+  if (!message) return;
+  const std::string_view line(message);
+  if (line.find("Preset") != line.npos || line.find("preset") != line.npos ||
+      line.find("Model version") != line.npos || line.find("Using model") != line.npos)
+    std::fprintf(stderr, "%s%s", message, line.ends_with('\n') ? "" : "\n");
+}
+
+void PrintResult(const Case& c, bool rr, const char* name, const std::vector<double>& times, unsigned long long bytes) {
+  std::vector<double> sorted = times;
+  std::sort(sorted.begin(), sorted.end());
+  double sum = 0;
+  for (double t : times) sum += t;
+  const size_t n = sorted.size();
+  const double median = (sorted[(n - 1) / 2] + sorted[n / 2]) / 2;
+  std::printf("%s,%s,%s,%u,%u,%u,%u,%zu,%.6f,%.6f,%.6f,%.6f,%.6f,%.3f\n", rr ? "RR" : "SR", c.mode, name,
+              c.render_w, c.render_h, c.create_w, c.create_h, n, sum / n, median, sorted.front(),
+              sorted[n * 95 / 100 - 1], sorted[n * 99 / 100 - 1], bytes / 1048576.0);
+  std::fflush(stdout);
+}
+
 }  // namespace
 
-int main(int argc, char** argv) {
-  if (argc < 2) {
-    std::fprintf(stderr, "usage: dlss_bench.exe <folder with nvngx_dlss.dll> [output width] [output height]\n");
+int wmain(int argc, wchar_t** argv) {
+  const bool rr = argc > 4 && std::wstring_view(argv[4]) == L"rr";
+  const bool legacy = argc > 5 && std::wstring_view(argv[5]) == L"--legacy";
+  const bool matrix = argc > 5, reverse = argc > 6;
+  if (argc < 2 || argc == 3 || argc > 7 || (argc > 4 && !rr && std::wstring_view(argv[4]) != L"sr") ||
+      (matrix && !legacy && std::wstring_view(argv[5]) != L"--matrix") || (rr && legacy) ||
+      (reverse && std::wstring_view(argv[6]) != L"--reverse")) {
+    std::fprintf(stderr, "usage: dlss_bench.exe <folder with nvngx_dlss.dll> [width height [sr|rr "
+                         "[--matrix|--legacy [--reverse]]]]\n");
     return 2;
   }
-  const std::string dir8 = argv[1];
-  const std::wstring dll_dir(dir8.begin(), dir8.end());
-  const UINT out_w = argc > 2 ? static_cast<UINT>(std::atoi(argv[2])) : 3840;
-  const UINT out_h = argc > 3 ? static_cast<UINT>(std::atoi(argv[3])) : 2160;
-
+  const std::wstring dll_dir(argv[1]);
+  const auto dimension = [](const wchar_t* text) -> UINT {
+    wchar_t* end = nullptr;
+    const long value = std::wcstol(text, &end, 10);
+    return *end || value < 1 || value > 16384 ? 0 : static_cast<UINT>(value);
+  };
+  const UINT out_w = argc > 2 ? dimension(argv[2]) : 3840;
+  const UINT out_h = argc > 3 ? dimension(argv[3]) : 2160;
+  if (out_w < 320 || out_h < 180) return 2;
   IDXGIFactory6* factory = nullptr;
   Check(CreateDXGIFactory2(0, IID_PPV_ARGS(&factory)), "CreateDXGIFactory2");
   IDXGIAdapter1* adapter = nullptr;
@@ -107,7 +169,7 @@ int main(int argc, char** argv) {
         "EnumAdapterByGpuPreference");
   DXGI_ADAPTER_DESC1 ad = {};
   adapter->GetDesc1(&ad);
-  std::wprintf(L"GPU: %ls, output %ux%u\n", ad.Description, out_w, out_h);
+  std::fprintf(stderr, "GPU: %ls, output %ux%u\n", ad.Description, out_w, out_h);
   Check(D3D12CreateDevice(adapter, D3D_FEATURE_LEVEL_12_0, IID_PPV_ARGS(&g_device)), "D3D12CreateDevice");
   D3D12_COMMAND_QUEUE_DESC qd = {};
   qd.Type = D3D12_COMMAND_LIST_TYPE_DIRECT;
@@ -142,8 +204,15 @@ int main(int argc, char** argv) {
   NVSDK_NGX_FeatureCommonInfo info = {};
   info.PathListInfo.Path = paths;
   info.PathListInfo.Length = 1;
+  if (matrix) {
+    info.LoggingInfo.LoggingCallback = TracePreset;
+    info.LoggingInfo.MinimumLoggingLevel = NVSDK_NGX_LOGGING_LEVEL_ON;
+    info.LoggingInfo.DisableOtherLoggingSinks = true;
+    std::puts("feature,mode,requested,input_w,input_h,create_w,create_h,n,mean_ms,median_ms,min_ms,p95_ms,p99_ms,ngx_mib");
+  }
   wchar_t temp[MAX_PATH];
-  GetTempPathW(MAX_PATH, temp);
+  const DWORD length = matrix ? GetCurrentDirectoryW(MAX_PATH, temp) : GetTempPathW(MAX_PATH, temp);
+  if (length == 0 || length >= MAX_PATH) return 1;
   if (NVSDK_NGX_FAILED(NVSDK_NGX_D3D12_Init_with_ProjectID(kProjectId, NVSDK_NGX_ENGINE_TYPE_CUSTOM, "1.0", temp,
                                                            g_device, &info))) {
     std::fprintf(stderr, "NGX init failed\n");
@@ -159,6 +228,8 @@ int main(int argc, char** argv) {
   }
   NVSDK_NGX_Parameter* params = nullptr;
   NVSDK_NGX_D3D12_AllocateParameters(&params);
+
+  if (matrix) NVSDK_NGX_Parameter_SetI(params, NVSDK_NGX_Parameter_FreeMemOnReleaseFeature, 1);
 
   // Inputs at the output size (the game renders into their top-left corner), contents irrelevant for timing.
   const auto srv = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
@@ -189,9 +260,9 @@ int main(int argc, char** argv) {
       {"Quality", NVSDK_NGX_PerfQuality_Value_MaxQuality, 12, q_w, q_h, q_w, q_h},
       {"Performance", NVSDK_NGX_PerfQuality_Value_MaxPerf, 5, p_w, p_h, p_w, p_h},
   };
-  const char* preset_names[] = {"", "", "", "", "", "E", "", "", "", "", "J", "K", "L", "M"};
+  const char* preset_names[] = {"Default", "", "", "", "", "E", "F", "", "", "", "J", "K", "L", "M"};
 
-  const bool rr = argc > 4 && std::string(argv[4]) == "rr";
+  if (matrix && !rr) cases = Matrix(out_w, out_h, false, reverse, legacy);
   if (rr) {
     // Guide buffers at the output size, the render size in their top-left corner.
     ID3D12Resource* albedo = Texture(out_w, out_h, DXGI_FORMAT_R8G8B8A8_UNORM, D3D12_RESOURCE_FLAG_NONE, srv);
@@ -199,16 +270,18 @@ int main(int argc, char** argv) {
     ID3D12Resource* normals = Texture(out_w, out_h, DXGI_FORMAT_R16G16B16A16_FLOAT, D3D12_RESOURCE_FLAG_NONE, srv);
     ID3D12Resource* roughness = Texture(out_w, out_h, DXGI_FORMAT_R8_UNORM, D3D12_RESOURCE_FLAG_NONE, srv);
     const char* rr_names[] = {"Default", "", "", "", "D", "E", "F"};
-    const std::vector<Case> rr_cases = {
+    std::vector<Case> rr_cases = {
         {"DLAA", NVSDK_NGX_PerfQuality_Value_DLAA, 0, out_w, out_h, out_w, out_h},
         {"Quality", NVSDK_NGX_PerfQuality_Value_MaxQuality, 0, q_w, q_h, q_w, q_h},
         {"Performance", NVSDK_NGX_PerfQuality_Value_MaxPerf, 0, p_w, p_h, p_w, p_h},
         {"Performance", NVSDK_NGX_PerfQuality_Value_MaxPerf, 4, p_w, p_h, p_w, p_h},
         {"Performance", NVSDK_NGX_PerfQuality_Value_MaxPerf, 5, p_w, p_h, p_w, p_h},
     };
-    std::printf("Ray Reconstruction\n%-12s %-7s %-11s %9s %9s %9s\n", "mode", "preset", "render", "mean ms",
+    if (matrix) rr_cases = Matrix(out_w, out_h, true, reverse);
+    else std::printf("Ray Reconstruction\n%-12s %-7s %-11s %9s %9s %9s\n", "mode", "preset", "render", "mean ms",
                 "median ms", "min ms");
     for (const Case& c : rr_cases) {
+      if (matrix) std::fprintf(stderr, "CASE RR %s %s\n", c.mode, rr_names[c.preset]);
       for (const char* hint : {NVSDK_NGX_Parameter_RayReconstruction_Hint_Render_Preset_DLAA,
                                NVSDK_NGX_Parameter_RayReconstruction_Hint_Render_Preset_Quality,
                                NVSDK_NGX_Parameter_RayReconstruction_Hint_Render_Preset_Balanced,
@@ -229,6 +302,7 @@ int main(int argc, char** argv) {
                                     NVSDK_NGX_DLSS_Feature_Flags_DepthInverted;
       NVSDK_NGX_Handle* feature = nullptr;
       if (NVSDK_NGX_FAILED(NGX_D3D12_CREATE_DLSSD_EXT(g_list, 1, 1, &feature, params, &create))) {
+        if (matrix) return 1;
         std::printf("%-12s %-7s %4ux%-6u creation failed\n", c.mode, rr_names[c.preset], c.render_w, c.render_h);
         Submit();
         continue;
@@ -268,6 +342,13 @@ int main(int argc, char** argv) {
         const D3D12_RANGE none = {0, 0};
         readback->Unmap(0, &none);
       }
+      if (matrix) {
+        unsigned long long usage = 0;
+        NGX_DLSSD_GET_STATS(caps, &usage);
+        PrintResult(c, true, rr_names[c.preset], times, usage);
+        NVSDK_NGX_D3D12_ReleaseFeature(feature);
+        continue;
+      }
       NVSDK_NGX_D3D12_ReleaseFeature(feature);
       std::vector<double> sorted = times;
       std::sort(sorted.begin(), sorted.end());
@@ -279,10 +360,11 @@ int main(int argc, char** argv) {
     cases.clear();  // ray reconstruction only
   }
 
-  if (!cases.empty())
+  if (!matrix && !cases.empty())
     std::printf("%-12s %-6s %-11s %-11s %9s %9s %9s %9s\n", "mode", "preset", "render", "created for", "mean ms",
                 "median ms", "min ms", "VRAM MB");
   for (const Case& c : cases) {
+    if (matrix) std::fprintf(stderr, "CASE SR %s %s\n", c.mode, preset_names[c.preset]);
     for (const char* hint :
          {NVSDK_NGX_Parameter_DLSS_Hint_Render_Preset_DLAA, NVSDK_NGX_Parameter_DLSS_Hint_Render_Preset_Quality,
           NVSDK_NGX_Parameter_DLSS_Hint_Render_Preset_Balanced, NVSDK_NGX_Parameter_DLSS_Hint_Render_Preset_Performance,
@@ -300,6 +382,7 @@ int main(int argc, char** argv) {
                                   NVSDK_NGX_DLSS_Feature_Flags_AutoExposure;
     NVSDK_NGX_Handle* feature = nullptr;
     if (NVSDK_NGX_FAILED(NGX_D3D12_CREATE_DLSS_EXT(g_list, 1, 1, &feature, params, &create))) {
+      if (matrix) return 1;
       std::printf("%-12s %-6s %4ux%-6u %4ux%-6u  creation failed\n", c.mode, preset_names[c.preset], c.render_w,
                   c.render_h, c.create_w, c.create_h);
       Submit();
@@ -307,7 +390,7 @@ int main(int argc, char** argv) {
     }
     Submit();
     unsigned long long vram = 0;
-    NGX_DLSS_GET_STATS(params, &vram);
+    NGX_DLSS_GET_STATS(caps, &vram);
     std::vector<double> times;
     for (int i = 0; i < kWarmup + kTimed; ++i) {
       NVSDK_NGX_D3D12_DLSS_Eval_Params eval = {};
@@ -338,6 +421,10 @@ int main(int argc, char** argv) {
       readback->Unmap(0, &none);
     }
     NVSDK_NGX_D3D12_ReleaseFeature(feature);
+    if (matrix) {
+      PrintResult(c, false, preset_names[c.preset], times, vram);
+      continue;
+    }
     std::vector<double> sorted = times;
     std::sort(sorted.begin(), sorted.end());
     double sum = 0;

@@ -38,9 +38,6 @@ struct DlssInputs {
   ID3D12Resource* specular_albedo = nullptr;
 };
 
-// The preset NVIDIA's default picks for the quality mode a render scale maps to: "K", "M" or "L".
-const char* DefaultPresetLetter(float scale);
-
 // NGX can report an invalid CUDA input view in its callback despite returning success from Evaluate.
 bool IsNgxDescriptorFailure(std::string_view line);
 
@@ -56,7 +53,7 @@ class Dlss {
   // DLSS's quality mode, 1 for DLAA. `hdr`: linear HDR color (before tonemapping); otherwise display-encoded color in
   // [0, 1]. For HDR without `auto_exposure`, every evaluation must pass an exposure texture (presets J and K use it).
   // `ray_reconstruction`: DLSS Ray Reconstruction (nvngx_dlssd.dll) instead of super resolution; it denoises the
-  // ray traced lighting as well, takes the guide buffers and no exposure, and uses its own presets (`preset` ignored).
+  // ray traced lighting as well, takes the guide buffers and no exposure, and takes its own preset (0, D, E or F).
   bool Create(ID3D12GraphicsCommandList* cmd, uint32_t width, uint32_t height, uint32_t render_width,
               uint32_t render_height, float scale, int preset, bool hdr, bool auto_exposure,
               bool ray_reconstruction = false);
@@ -67,6 +64,8 @@ class Dlss {
   bool available() const { return available_; }
   bool rr_available() const { return rr_available_; }
   bool feature_rr() const { return rr_; }
+  int feature_preset() const { return preset_; }
+  int reported_model() const { return reported_model_; }
   bool descriptor_failed() const { return descriptor_failed_; }
   bool has_feature() const { return feature_ != nullptr; }
   uint32_t feature_width() const { return width_; }  // output size
@@ -100,6 +99,9 @@ class Dlss {
   NVSDK_NGX_Handle* feature_ = nullptr;
   bool initialized_ = false;
   bool available_ = false;
+  bool prefer_k_ = false;
+  int preset_ = 0;
+  int reported_model_ = 0;
   bool rr_available_ = false;
   bool rr_ = false;  // the feature is Ray Reconstruction
   uint32_t width_ = 0;
