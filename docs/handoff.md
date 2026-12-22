@@ -1,19 +1,47 @@
 # Elden Ring DLSS handoff
 
-## After 0.4.4 · problem reports
+## 0.4.5 · 2026-12-21
+
+The package was tested on 2026-12-21 from its own zip: offline me3 profile, save copy, ReShade 6.9.1, game 1.17.2, RTX 5070 Ti with
+driver 621.47, 4K. SHA-256 of `EldenRingDLSS-0.4.5.zip`: 188a9b0679d2e111e6d5ef70a23e115af7dcf2eb28042a8e3fc71d2e49ca7acf.
+That file is the release. Repeat the checks after a rebuild.
+
+- **Steady surrounding light** (`LightZoneFix`, [recon.md](recon.md#light-that-drops-out-for-a-few-frames-worked-around-in-045)).
+  In the 70 minutes in which the drop came most, 15 of 17 starts showed it with the workaround off and none of 9 with it on (builds
+  before the final one). In the 40 minutes after, 1 of 10 and 0 of 11. All at 4K and 50% with ray tracing off.
+- **RT Maximum, RR and FG 2x** at 50% as a fresh install. 851 frames, 0 failed, RR and FG running, 84,405 passes corrected, 0
+  constants dropped. Shadow and AO rays redirected in every RR frame, 0 failed or unmapped, `missing` 0.
+- **Upgrade.** Only the add-on replaced over 0.4.4's settings file, which has none of the new keys. It runs with the light
+  workaround on.
+- **HDR and SDR.** The runs above were in HDR10. One start with HDR off gave the same picture at 50, 67 and 100% and without DLSS, with
+  170,711 passes corrected and 0 failed. Log and report name the output right in both, also when it is switched in the title menu.
+- **Effects at render scales below 1.** At the First Step grace the flame, its glow, sparks, mist, light shafts and distant haze sit
+  at the same place and size at 50, 67 and 100% and without DLSS.
+- **Problem report.** Twenty seconds save as 3 to 6 MB. Recording costs 0.02 ms a frame at 67% and 0.28 ms at 33%. F8, the notification
+  sound, live scale changes while recording and the files' privacy were checked: no user name, PC name or Steam ID in them.
+- **Not covered:** other GPUs, combat and long sessions.
+- **Known, not fixed.** Both at 50%:
+  - Soft shadow edges on grass 50 to 100 m away flicker by 2 to 9 brightness steps out of 255 (0.5 at 100%), in 0.4.4 too. Fewer jitter
+    positions helped in some recordings and not in others.
+  - Some far trees (top right of the view from the chapel stairs) show combs and slanted lines about 4 pixels apart, faint at 67% and
+    gone at 100%. None of these removes them: model K, 8 jitter positions, no tree motion vectors, texture mip bias -1 or 0. The game's
+    own dither of far trees is the suspect.
+
+### Problem reports
 
 `ProblemReport=1` or the overlay's "Problem report" keeps 20 seconds in memory and F8 writes `reports/report_<time>.zip`
-(`src/problem_report.hpp`, `light_watch.hpp`, `report_picture.hpp`; steps for players in `docs/support.md`). Read one with
-`python tools/light_watch.py report.zip --sheet frames.png`. `ProblemReport=2` is the full development form.
+(`src/problem_report.hpp`, `light_watch.hpp`, `report_picture.hpp`, `report_light.hpp`; steps for players in `docs/support.md`).
+Read one with `python tools/light_watch.py report.zip --sheet frames.png`. `ProblemReport=2` is the full development form.
 
 - **Checked offline** (`erdlss_regressions --report <folder>`): names removed, the log picked, a whole report from settings to zip,
-  a planted flash found by the reader, and the picture pass on an RTX 5070 Ti.
-- **Not yet run in the game:** the compact recorder and the picture pass together. Before a release, load in once with it on: look
-  at a saved zip, its size, and the frame time with the box on and off. By estimate from a full recording, 15 seconds of
-  lighting data zip to about 1.5 MB, plus the pictures.
+  a planted flash found by the reader, and both picture passes on an RTX 5070 Ti.
 - Generated frames are not in the pictures. A fault only they show needs `tools/flash_watch`.
+- **HDR.** ReShade's tag stays at sRGB when the game switches to HDR on the test PC. The report names the output by the game's last
+  pass and adds ReShade's tag when they differ.
 - **Frame Generation state.** Streamline's tagging at the TAA now restores the game's list state at once. Before, the ways out that
   leave the draw to the game (first frame, scale changes, loading) skipped it. Found by reading; no symptom was tied to it.
+- **Faults that come in stretches.** The light drop-out showed in nearly every start for an hour and then hardly at all. Mix starts
+  with and without a change and compare only within the same stretch: clean starts in a quiet one prove nothing.
 
 ## 0.4.4 · 2026-12-21
 

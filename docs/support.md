@@ -1,8 +1,8 @@
 # Elden Ring DLSS player support
 
-## Updating to 0.4.4
+## Updating to 0.4.5
 
-From 0.4.3, close the game, back up your profile and replace only `EldenRingDLSS.addon64`. The NVIDIA
+From 0.4.3 or 0.4.4, close the game, back up your profile and replace only `EldenRingDLSS.addon64`. The NVIDIA
 files and ReShade 6.9.1 stay the same. The rest of this section is for older versions.
 
 Use [ReShade 6.9.1 with full add-on support](https://reshade.me/). Avoid 6.9.0.
@@ -31,7 +31,9 @@ older add-on, Ray Reconstruction could run while custom rays were missing.
 | Shimmer with Ray Reconstruction | Keep tree motion vectors on. RR foliage stability defaults to 1.00 for preset F. Try a lower value if branches look soft or leave trails. 0 disables the hint. |
 | Distant tree shimmer | Keep `WindTrees=1` and try `WindTreeDistance=50` in the overlay or INI. This fades out tree wind motion between 37.5 and 50 metres. Camera motion stays active. Set the distance to 0 to restore unlimited range. `WindTrees=0` disables tree wind motion at every distance. |
 | Strong moving shadows or fine foliage that crawls | Compare the same view with Frame Generation off. Try 67% or 100% with preset K. Restart after setting the scale so the texture mip bias matches it. Lighting, wind and camera motion all matter. |
-| Brief dark flashes while moving at high frame rates | Try `FrameGeneration=0` and restart. Try the normal 60 FPS cap separately. Please report whether this happens with ray tracing off, and whether changing scale after launch matters. Still under investigation. |
+| Brief dark flashes while moving at high frame rates | Try `FrameGeneration=0` and restart. Try the normal 60 FPS cap separately. Please report whether this happens with ray tracing off, and whether changing scale after launch matters. A [problem report](#problem-reports) helps most. Still under investigation. |
+| Lighting that flips between two looks, or drops out | Update to 0.4.5 and keep `LightZoneFix=1`. The game itself can draw the light around you black or too dark for a few frames, mostly in the first seconds after loading, and 0.4.5 works around that. We don't know that every report has this cause. If it still happens, save a [problem report](#problem-reports) right after a flip and say whether it stops with Frame Generation off after a restart. |
+| At 50%, soft shadow edges on grass shimmer, or far trees show a fine pattern of lines | Known and not fixed yet. Both are weaker at 67%, and the lines are gone at 100%. Restart after setting the scale. Preset K, tree wind off or softer textures did not help. |
 | HDR looks grey or washed out | Compare the same view offline without ReShade. On our test PC, game 1.17.2 looked the same with no mods loaded, so the add-on may not be the cause. Report your GPU, driver, Windows HDR setting and whether it differs. |
 | Freeze on a resolution switch with Frame Generation | Select the final resolution with Frame Generation off, restart, then try fixed 2x before Dynamic. If startup fails, set `FrameGeneration=0` in the INI with the game closed. DSR and DLDSR on laptops still need confirmation. |
 
@@ -58,26 +60,28 @@ Restore both values to 0 before relaunching if it fails.
 ## Reporting a problem
 
 Use [GitHub issues](https://github.com/masonpetrosky/EldenRingDLSS/issues) or
-[Nexus bugs](https://www.nexusmods.com/eldenring/mods/11315?tab=bugs). Include the game, mod,
-ReShade and loader versions, GPU and driver, output resolution and HDR state. Give the scale,
-preset, Frame Generation, ray tracing and Ray Reconstruction settings, the nearest grace and
-a short sequence that reproduces it. If other mods are needed, include their load order.
+[Nexus bugs](https://www.nexusmods.com/eldenring/mods/11315?tab=bugs). Say what you saw, the nearest grace and
+a short sequence that reproduces it. If other mods are needed, include their load order. Attach a
+problem report, or give the same facts by hand: the game, mod, ReShade and loader versions, GPU and driver, output
+resolution and HDR state, scale, preset, Frame Generation, ray tracing and Ray Reconstruction settings.
 
 ### Problem reports
 
-Versions after 0.4.4 can save what we need in one file. It helps most with things that come and go: flashes, lighting that
+0.4.5 and later can save what we need in one file. It helps most with things that come and go: flashes, lighting that
 flips, stutters.
 
 1. Open Home → Add-ons → Elden Ring DLSS → Problem report and tick **Record the last 20 seconds**. For a problem that
    starts with the game, set `ProblemReport=1` in `EldenRingDLSS.ini` before launching instead.
 2. Play until you see the problem, then press **F8** within a few seconds. Windows' notification sound means it is saved.
-3. Attach the newest zip from the `reports` folder beside `EldenRingDLSS.addon64` to a GitHub issue or a Nexus bug. Say what
-   you saw, where, and what you were doing, such as turning the camera.
+3. Attach the newest zip from the `reports` folder beside `EldenRingDLSS.addon64` to a
+   [GitHub issue](https://github.com/masonpetrosky/EldenRingDLSS/issues). Nexus takes no files: put the zip on a file-sharing
+   site and post the link there. Say what you saw, where, and what you were doing, such as turning the camera.
 4. Untick the box when you are done. Recording costs a little performance.
 
-The zip holds `report.txt` (versions, graphics card and driver, memory, settings, names of loaded DLLs), `log.txt` (the lines
-of ReShade's log that matter) and `lighting.bin` (camera position, frame times, the game's lighting passes, and a 64 × 36 grey
-brightness picture of each frame). Your Windows user name, user folder and PC name are replaced. The add-on sends
+The zip holds `report.txt` (versions, graphics card and driver, memory, settings, ReShade effects in use, names of loaded
+DLLs), `log.txt` (the lines of ReShade's log that matter) and `lighting.bin` (camera position, frame times, what DLSS and Frame
+Generation did, the game's lighting passes, and for each frame a 64 × 36 grey brightness picture and eight 32 × 18 ones of
+its light and shadow). Your Windows user name, user folder and PC name are replaced. The add-on sends
 nothing by itself. Both text files can be read before sharing. `ReportKey` changes the key.
 
 If the game crashes, there is no zip. Send the log as below.

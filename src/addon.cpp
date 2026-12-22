@@ -41,9 +41,11 @@
 #include "pre_lists.hpp"
 #include "problem_report.hpp"
 #include "render_scale.hpp"
+#include "report_light.hpp"
 #include "report_picture.hpp"
 #include "rr_guides.hpp"
 #include "rt_pipeline.hpp"
+#include "shader_registers.hpp"
 #include "skin_motion.hpp"
 #include "ao_upscale.hpp"
 #include "state_tracking.hpp"
@@ -77,7 +79,10 @@ enum class Pass : uint8_t {
   kOther, kScene, kMotionPrep, kTaa, kSharpen, kToneMap, kBlendUi,
   kEmissiveGlow,  // the glow pass that reads the scene's emissive buffer
   kDofCoc,        // the depth of field pass that reads the half-size depth
+  kLightZone,     // GXEnvMapRegion[Box]: the surrounding light of one of the game's environment-map zones (ZoneDraw)
+  kLightAmbient,  // GXLightDeferredAO: the light of the environment-map zones and the mask of shadows and AO put together
   kLightDir,      // the sun light pass, which reads the complete G-buffer (Ray Reconstruction's guides)
+  kLightSum,      // GXLightComposite: the finished light, diffuse and specular
   kAoReproj,      // the AO chain's temporal pass (half size)
   kAoUpscale,     // the AO chain's bilateral upscale to full size
   kCameraMotion,  // MotionBlurWriteCMBVelocity: the camera's motion from depth, under the velocity draws
@@ -115,13 +120,24 @@ struct SceneParams {
   erdlss::FgCamera fg;  // the camera for frame generation
 };
 
-// A constant edit to apply when its command list is submitted after the TAA.
+// A constant edit to apply when its command list is submitted after the TAA: what the memory held at the recording, and
+// what to write.
 struct PendingEdit {
   resource buffer = {0};
   uint64_t offset = 0;
   uint32_t count = 0;
-  float values[16] = {};
+  float before[16] = {}, values[16] = {};
 };
+
+// Writes a pending edit. Not if the memory holds neither what was read nor the edit itself (draws can share an
+// allocation): then the game has given it to another pass since, perhaps one the GPU has still to run.
+bool ApplyPendingEdit(void* memory, const PendingEdit& edit) {
+  const size_t size = edit.count * sizeof(float);
+  if (std::memcmp(memory, edit.values, size) == 0) return true;
+  if (std::memcmp(memory, edit.before, size) != 0) return false;
+  std::memcpy(memory, edit.values, size);
+  return true;
+}
 
 struct __declspec(uuid("2b0f6a0e-6a47-4c2b-9d2a-5b3c6a1f9e11")) CmdData {
   pipeline current = {0};
@@ -172,7 +188,9 @@ struct __declspec(uuid("2b0f6a0e-6a47-4c2b-9d2a-5b3c6a1f9e11")) CmdData {
   uint32_t prof_draws = 0;
   int prof_kind = 0;
   uint64_t prof_pipeline = 0;
-  std::vector<erdlss::LightDraw> lights;  // the named passes recorded here (dev remote "lightwatch")
+  std::vector<erdlss::LightDraw> lights;  // the named passes recorded here (problem reports, dev remote "lightwatch")
+  uint64_t shadow_part = 0;               // the last draw into a depth target alone: its target and viewport,
+  size_t shadow_at = 0;                   // and where `lights` counts that
 };
 
 struct Config {
@@ -229,6 +247,7 @@ struct Config {
   // While upscaling, the water's screen-space reflections at the size the game uses at a 100% render scale
   // (water_ssr.hpp) instead of its share of it.
   bool water_reflections = true;
+  bool light_zone_fix = true;  // keeps the game's surrounding light from dropping out for a few frames (ZoneDraw)
   bool dred = false;  // development: D3D12 crash breadcrumbs (dred.hpp), read at startup
   bool flip_jitter_x = false;
   bool flip_jitter_y = false;
@@ -313,11 +332,24 @@ erdlss::FrameGeneration g_fg;
 erdlss::GpuProfiler g_profiler;  // dev remote "gpuprofile"
 erdlss::LightWatch g_light_watch;  // problem reports, dev remote "lightwatch"
 erdlss::ReportPicture g_report_picture;
+erdlss::ReportLight g_report_light;
 // Ini ProblemReport: 0 off, 1 keep the last seconds for a report, 2 in full detail (development). ReportKey (F8) saves.
 std::atomic<int> g_report_mode{0};
 int g_report_key = VK_F8;
 std::mutex g_report_mutex;
 std::string g_report_state;  // for the overlay
+std::string g_report_effects = "unknown";  // the ReShade effects that are on, under g_report_mutex
+std::atomic<uint32_t> g_frame_state{0};  // FrameFacts bits of the frame being made
+// The thread that writes a report runs this add-on's code, so the add-on waits for it before it goes.
+struct ReportThread {
+  std::thread thread;
+  void Wait() {
+    if (thread.joinable()) thread.join();
+  }
+  ~ReportThread() {
+    if (thread.joinable()) thread.detach();  // the process is ending
+  }
+} g_report_thread;
 std::atomic<uint64_t> g_blur_frame{0};  // g_frame of the game's last motion blur (0: not seen)
 std::atomic<uint64_t> g_wind_errors{0};
 std::atomic<uint64_t> g_wind_resolves{0};
@@ -326,6 +358,8 @@ std::mutex g_dlss_mutex;
 
 std::shared_mutex g_pipeline_mutex;
 std::unordered_map<uint64_t, Pass> g_pipelines;
+std::unordered_set<uint64_t> g_hdr_composites;  // those of kBlendUi that write HDR, under g_pipeline_mutex
+std::atomic<bool> g_output_hdr{false};          // the game's last composite was one of them
 
 std::mutex g_scene_mutex;
 SceneParams g_scene;  // most recent valid scene constants, for command lists without their own
@@ -485,8 +519,18 @@ std::atomic<uint64_t> g_ssr_lit_dual{0};  // of g_ssr_lit, those in lists decide
 std::mutex g_passlog_mutex;
 std::atomic<uint64_t> g_passlog_frame{0};  // the frame to log, 0 = off
 std::vector<std::string> g_passlog;
+// The queries of ZoneDraw.
+std::mutex g_zone_mutex;
+Microsoft::WRL::ComPtr<ID3D12QueryHeap> g_zone_queries;
+std::atomic<uint64_t> g_zone_draws{0};
+
+// The pixel (or compute) shader's name of every pipeline, empty for materials, and the registers its shaders declare.
+struct PipelineShaders {
+  std::string name;
+  erdlss::ShaderRegisters vertex, pixel, compute;
+};
 std::shared_mutex g_name_mutex;
-std::unordered_map<uint64_t, std::string> g_pipeline_names;  // pixel shader names of non-material pipelines
+std::unordered_map<uint64_t, PipelineShaders> g_pipeline_shaders;
 
 // States the game leaves a few textures in, from its barriers, for the add-on's own transitions of them.
 struct Watched {
@@ -777,6 +821,7 @@ void LoadConfig() {
   g_config.allow_proton_fg = ReadInt(L"AllowProtonFG", 0) == 1;
   g_config.frame_generation = frame_generation < 0 ? -1 : frame_generation < 2 ? 0 : std::min(frame_generation, 6);
   g_config.water_reflections = ReadInt(L"WaterReflections", 1) != 0;
+  g_config.light_zone_fix = ReadInt(L"LightZoneFix", 1) != 0;
   g_npc_stage = std::clamp(ReadInt(L"NpcStage", 3), 1, 3);
   g_config.dred = ReadInt(L"Dred", 0) != 0;
   g_config.ray_reconstruction = ReadInt(L"RayReconstruction", 0) != 0;
@@ -816,6 +861,7 @@ void SaveConfig() {
   WriteInt(L"FrameGeneration", g_config.frame_generation);
   WriteInt(L"FrameGenerationUI", g_config.frame_generation_ui ? 1 : 0);
   WriteInt(L"WaterReflections", g_config.water_reflections);
+  WriteInt(L"LightZoneFix", g_config.light_zone_fix);
   WriteInt(L"RayReconstruction", g_config.ray_reconstruction);
   WriteInt(L"WindTreeCapacity", g_config.wind_tree_capacity);
   WriteInt(L"FlipJitterX", g_config.flip_jitter_x);
@@ -849,6 +895,9 @@ Pass Classify(uint32_t count, const pipeline_subobject* subobjects) {
   if (Contains(ps, "EmissiveToGlowPS")) return Pass::kEmissiveGlow;
   if (Contains(ps, "LensSimu2_ComputeCoC")) return Pass::kDofCoc;
   if (Contains(ps, "GXLightAcc_DDirLightShadowed")) return Pass::kLightDir;
+  if (Contains(ps, "GXEnvMapRegion[Box]")) return Pass::kLightZone;
+  if (Contains(ps, "GXLightDeferredAO")) return Pass::kLightAmbient;
+  if (Contains(ps, "GXLightComposite")) return Pass::kLightSum;
   if (Contains(ps, "ScreenSpaceAO2_SeparatedReProj")) return Pass::kAoReproj;
   if (Contains(ps, "ScreenSpaceAO2_BilateralUpScale")) return Pass::kAoUpscale;
   if (Contains(ps, "MotionBlurWriteCMBVelocity")) return Pass::kCameraMotion;
@@ -865,12 +914,24 @@ Pass Classify(uint32_t count, const pipeline_subobject* subobjects) {
 
 // --- Binding lookups ---------------------------------------------------------------------------------------
 
+// The descriptor tables bound for a stage, or end().
+auto BoundTables(state_tracking& state, shader_stage stage) {
+  auto it = state.descriptor_tables.find(stage == shader_stage::compute ? shader_stage::all_compute
+                                                                         : shader_stage::all_graphics);
+  // Compute tables are not always tracked under all_compute (the ray tracing denoiser's were not): take any key with
+  // the compute stage.
+  if (it == state.descriptor_tables.end() && stage == shader_stage::compute)
+    it = std::find_if(state.descriptor_tables.begin(), state.descriptor_tables.end(),
+                      [](const auto& entry) { return (entry.first & shader_stage::compute) != 0; });
+  return it;
+}
+
 resource BoundResource(command_list* cmd_list, shader_stage stage, uint32_t reg) {
   device* const dev = cmd_list->get_device();
   auto* const state = cmd_list->get_private_data<state_tracking>();
   auto* const descriptors = dev->get_private_data<erdlss::Descriptors>();
   if (state == nullptr || descriptors == nullptr) return {0};
-  const auto it = state->descriptor_tables.find(shader_stage::all_graphics);
+  const auto it = BoundTables(*state, stage);
   if (it == state->descriptor_tables.end()) return {0};
   descriptor_heap heap = {0};
   uint32_t offset = 0;
@@ -1471,8 +1532,24 @@ void StretchPostInputs(command_list* cmd_list, CmdData& data, uint32_t width, ui
 
 std::string PipelineName(uint64_t pipeline) {
   std::shared_lock lock(g_name_mutex);
-  const auto it = g_pipeline_names.find(pipeline);
-  return it == g_pipeline_names.end() ? std::string() : it->second;
+  const auto it = g_pipeline_shaders.find(pipeline);
+  return it == g_pipeline_shaders.end() ? std::string() : it->second.name;
+}
+
+// The registers a pipeline's vertex, pixel or compute shader declares.
+erdlss::ShaderRegisters RegistersOf(uint64_t pipeline, shader_stage stage) {
+  std::shared_lock lock(g_name_mutex);
+  const auto it = g_pipeline_shaders.find(pipeline);
+  if (it == g_pipeline_shaders.end()) return {};
+  return stage == shader_stage::vertex ? it->second.vertex : stage == shader_stage::pixel ? it->second.pixel : it->second.compute;
+}
+
+// Whether a pipeline's shader reads constant buffer `reg`. The game's descriptor tables have a slot for every register,
+// and one the shader does not declare still holds what an earlier draw left there: memory that may belong to any other
+// pass by now. True where it is not known.
+bool DeclaresConstants(uint64_t pipeline, shader_stage stage, uint32_t reg) {
+  const erdlss::ShaderRegisters declared = RegistersOf(pipeline, stage);
+  return !declared.known || declared.HasConstants(reg);
 }
 
 // While set (CorrectPostPass for a list decided at submission), EditBoundConstants computes its edits into this list
@@ -1487,13 +1564,7 @@ bool BoundConstantRange(command_list* cmd_list, shader_stage stage, uint32_t reg
   auto* const descriptors = dev->get_private_data<erdlss::Descriptors>();
   at = 1;
   if (state == nullptr || descriptors == nullptr) return false;
-  auto it = state->descriptor_tables.find(stage == shader_stage::compute ? shader_stage::all_compute
-                                                                          : shader_stage::all_graphics);
-  // Compute tables are not always tracked under all_compute (the ray tracing denoiser's were not): take any key with
-  // the compute stage.
-  if (it == state->descriptor_tables.end() && stage == shader_stage::compute)
-    it = std::find_if(state->descriptor_tables.begin(), state->descriptor_tables.end(),
-                      [](const auto& entry) { return (entry.first & shader_stage::compute) != 0; });
+  const auto it = BoundTables(*state, stage);
   at = 2;
   if (it == state->descriptor_tables.end()) return false;
   descriptor_heap heap = {0};
@@ -1510,7 +1581,7 @@ bool BoundConstantRange(command_list* cmd_list, shader_stage stage, uint32_t reg
 // Edits `count` floats at byte `offset` of the constant buffer bound to `reg` of `stage`, in the upload heap before
 // the GPU reads them (every pass after the TAA has its own allocations: tools/rdc_cbbinds.py). `edit` gets the
 // values and returns whether it changed them. `step` (optional) tells where it stopped: 1-4 as in BoundConstantRange
-// (4 also when the buffer is too small), 5 mapping failed, 6 the edit kept the values.
+// (4 also when the buffer is too small), 5 mapping failed, 6 the edit kept the values, 7 the shader does not read `reg`.
 template <typename Edit>
 bool EditBoundConstants(command_list* cmd_list, shader_stage stage, uint32_t reg, uint32_t offset, uint32_t count,
                         Edit edit, int* step = nullptr) {
@@ -1519,26 +1590,29 @@ bool EditBoundConstants(command_list* cmd_list, shader_stage stage, uint32_t reg
   device* const dev = cmd_list->get_device();
   at = 1;
   if (count > 16) return false;
+  if (const auto* const data = cmd_list->get_private_data<CmdData>();
+      data != nullptr && !DeclaresConstants(data->current.handle, stage, reg)) {
+    at = 7;
+    return false;
+  }
   buffer_range range = {};
   if (!BoundConstantRange(cmd_list, stage, reg, &range, at) || range.size < offset + count * 4) return false;
   void* mapped = nullptr;
   at = 5;
   if (!dev->map_buffer_region(range.buffer, range.offset + offset, count * 4, map_access::read_write, &mapped))
     return false;
-  float values[16];
-  std::memcpy(values, mapped, count * 4);
-  const bool changed = edit(values);
+  PendingEdit pending;
+  pending.buffer = range.buffer;
+  pending.offset = range.offset + offset;
+  pending.count = count;
+  std::memcpy(pending.before, mapped, count * 4);
+  std::memcpy(pending.values, pending.before, count * 4);
+  const bool changed = edit(pending.values);
   at = changed ? 0 : 6;
-  if (changed && t_defer != nullptr) {
-    PendingEdit pending;
-    pending.buffer = range.buffer;
-    pending.offset = range.offset + offset;
-    pending.count = count;
-    std::memcpy(pending.values, values, count * 4);
+  if (changed && t_defer != nullptr)
     t_defer->push_back(pending);
-  } else if (changed) {
-    std::memcpy(mapped, values, count * 4);
-  }
+  else if (changed)
+    std::memcpy(mapped, pending.values, count * 4);
   dev->unmap_buffer_region(range.buffer);
   return changed;
 }
@@ -1568,59 +1642,84 @@ bool FixBokehScales(float* levels, uint32_t count, float sx, float sy) {
   return changed;
 }
 
-// Reads the constant buffer bound to `reg` of `stage` (its first 4 KB at most).
-bool ReadBoundConstants(command_list* cmd_list, shader_stage stage, uint32_t reg, std::vector<float>* values) {
-  buffer_range range = {};
-  int at = 0;
-  if (!BoundConstantRange(cmd_list, stage, reg, &range, at)) return false;
-  const uint64_t size = (std::min<uint64_t>)(range.size, 4096) & ~uint64_t{3};
-  if (size < 8) return false;
-  device* const dev = cmd_list->get_device();
-  void* mapped = nullptr;
-  if (!dev->map_buffer_region(range.buffer, range.offset, size, map_access::read_only, &mapped)) return false;
-  values->resize(static_cast<size_t>(size / 4));
-  std::memcpy(values->data(), mapped, static_cast<size_t>(size));
-  dev->unmap_buffer_region(range.buffer);
-  return true;
+// A material draw while a report is kept. Into a depth target alone it is a shadow map's (or the depth prepass's): counted
+// per target and part of it, so an object missing from a shadow map shows.
+void WatchShadowDraw(command_list* cmd_list, CmdData& data, uint32_t indices, uint32_t instances) {
+  auto* const state = cmd_list->get_private_data<state_tracking>();
+  if (state == nullptr || state->depth_stencil == 0 || state->viewports.empty()) return;
+  for (const resource_view target : state->render_targets)
+    if (target != 0) return;
+  const viewport& vp = state->viewports[0];
+  const uint32_t part[4] = {static_cast<uint32_t>(vp.x), static_cast<uint32_t>(vp.y), static_cast<uint32_t>(vp.width),
+                            static_cast<uint32_t>(vp.height)};
+  uint64_t key = state->depth_stencil.handle;
+  for (const uint32_t v : part) key = (key ^ v) * 0x9E3779B97F4A7C15ull;
+  if (data.shadow_at >= data.lights.size() || data.shadow_part != key) {
+    device* const dev = cmd_list->get_device();
+    const resource target = dev->get_resource_from_view(state->depth_stencil);
+    if (target == 0) return;
+    const resource_desc desc = dev->get_resource_desc(target);
+    char name[96];
+    std::snprintf(name, sizeof(name), "depth target %ux%u #%04llx, part %u,%u %ux%u", desc.texture.width, desc.texture.height,
+                  static_cast<unsigned long long>((target.handle >> 8) & 0xFFFF), part[0], part[1], part[2], part[3]);
+    data.shadow_part = key;
+    data.shadow_at = data.lights.size();
+    data.lights.push_back({name, g_frame.load()});
+    data.lights.back().draws = 0;
+  }
+  erdlss::LightDraw& all = data.lights[data.shadow_at];
+  ++all.draws;
+  all.count = all.draws;
+  all.instances += indices / 3 * (std::max)(instances, 1u);
 }
 
-// Problem reports and dev remote "lightwatch": notes a named draw or dispatch, for lighting passes with the constants
-// bound to it.
+// Problem reports and dev remote "lightwatch": notes a named draw or dispatch, for lighting passes with the constants and
+// textures its shader reads.
 void WatchLight(command_list* cmd_list, CmdData& data, bool compute, uint32_t count, uint32_t instances) {
   if (!g_light_watch.active()) return;
   erdlss::LightDraw draw;
   draw.name = PipelineName(data.current.handle);
-  if (draw.name.empty()) return;
+  if (draw.name.empty()) {
+    if (!compute) WatchShadowDraw(cmd_list, data, count, instances);
+    return;
+  }
   draw.frame = g_frame.load();
   draw.count = count;
   draw.instances = instances;
   const bool compact = g_light_watch.compact();
-  if (compact ? erdlss::LightWatch::CompactBytes(draw.name, 1) != 0 || erdlss::LightWatch::CompactBytes(draw.name, 3) != 0
-              : erdlss::LightWatch::IsLight(draw.name)) {
+  if (compact ? erdlss::LightWatch::Compact(draw.name) : erdlss::LightWatch::IsLight(draw.name)) {
     device* const dev = cmd_list->get_device();
-    if (!compute)
-      for (uint32_t reg = 0; reg < std::size(draw.textures); ++reg)
-        draw.textures[reg] = BoundResource(cmd_list, shader_stage::pixel, reg).handle;
-    for (uint8_t reg = 0; reg < 14; ++reg) {
-      const uint32_t most =
-          compact ? erdlss::LightWatch::CompactBytes(draw.name, reg) : erdlss::LightWatch::kConstantBytes;
-      if (most == 0) continue;
-      buffer_range range = {};
-      int at = 0;
-      if (!BoundConstantRange(cmd_list, compute ? shader_stage::compute : shader_stage::pixel, reg, &range, at)) continue;
-      const uint64_t size = (std::min<uint64_t>)(range.size, most) & ~uint64_t{3};
-      void* mapped = nullptr;
-      if (size == 0 || !dev->map_buffer_region(range.buffer, range.offset, size, map_access::read_only, &mapped))
-        continue;
-      erdlss::LightConstants c;
-      c.buffer = range.buffer.handle;
-      c.offset = range.offset;
-      c.reg = reg;
-      const auto* bytes = static_cast<const uint8_t*>(mapped);
-      c.recorded.assign(bytes, bytes + size);
-      dev->unmap_buffer_region(range.buffer);
-      draw.constants.push_back(std::move(c));
+    const shader_stage main = compute ? shader_stage::compute : shader_stage::pixel;
+    const erdlss::ShaderRegisters declared = RegistersOf(data.current.handle, main);
+    for (uint64_t left = declared.known ? declared.textures : 0xFF; left != 0 && draw.textures.size() < 16; left &= left - 1) {
+      const auto reg = static_cast<uint8_t>(std::countr_zero(left));
+      draw.textures.push_back({reg, BoundResource(cmd_list, main, reg).handle});
     }
+    for (const shader_stage stage : {main, shader_stage::vertex})
+      for (uint8_t reg = 0; reg < 14 && !(compute && stage == shader_stage::vertex); ++reg) {
+        const uint32_t most =
+            compact ? erdlss::LightWatch::CompactBytes(draw.name, reg) : erdlss::LightWatch::kConstantBytes;
+        buffer_range range = {};
+        int at = 0;
+        if (most == 0 || !DeclaresConstants(data.current.handle, stage, reg) ||
+            !BoundConstantRange(cmd_list, stage, reg, &range, at) ||
+            std::any_of(draw.constants.begin(), draw.constants.end(), [&](const erdlss::LightConstants& c) {
+              return c.buffer == range.buffer.handle && c.offset == range.offset;  // the same for both shaders
+            }))
+          continue;
+        const uint64_t size = (std::min<uint64_t>)(range.size, most) & ~uint64_t{3};
+        void* mapped = nullptr;
+        if (size == 0 || !dev->map_buffer_region(range.buffer, range.offset, size, map_access::read_only, &mapped))
+          continue;
+        erdlss::LightConstants c;
+        c.buffer = range.buffer.handle;
+        c.offset = range.offset;
+        c.reg = stage == shader_stage::vertex ? static_cast<uint8_t>(reg | erdlss::LightConstants::kVertex) : reg;
+        const auto* bytes = static_cast<const uint8_t*>(mapped);
+        c.recorded.assign(bytes, bytes + size);
+        dev->unmap_buffer_region(range.buffer);
+        draw.constants.push_back(std::move(c));
+      }
   }
   data.lights.push_back(std::move(draw));
 }
@@ -1640,6 +1739,7 @@ void SubmitLights(device* dev, CmdData& data) {
     g_light_watch.Submit(data.lights, g_frame.load());
   }
   data.lights.clear();
+  data.shadow_part = 0;
 }
 
 double QpcSeconds() {
@@ -1673,19 +1773,80 @@ void PictureForReport(ID3D12GraphicsCommandList* native) {
   g_report_picture.Record(native, reinterpret_cast<ID3D12Resource*>(g_output.handle), g_frame.load());
 }
 
-std::string ReportText();
+// Before the game's draw of these two passes: what the frame's light is made of, as small pictures. The pass that adds the AO
+// reads the shadows with the AO and the light of the environment-map zones; the composite reads the finished light, after the
+// sun and the lamps were added.
+void LightForReport(command_list* cmd_list, const CmdData& data) {
+  auto* const state = cmd_list->get_private_data<state_tracking>();
+  if (g_report_mode == 0 || state == nullptr || state->viewports.empty()) return;
+  device* const dev = cmd_list->get_device();
+  std::lock_guard resource_lock(g_resource_cache_mutex);
+  erdlss::ReportLight::Source sources[6];
+  uint32_t count = 0;
+  std::string other;  // what was there instead
+  // Only what the shader reads: anything can be left at the other registers.
+  const erdlss::ShaderRegisters declared = RegistersOf(data.current.handle, shader_stage::pixel);
+  const auto bound = [&](uint32_t reg) {
+    return (declared.textures >> reg & 1) != 0 ? BoundResource(cmd_list, shader_stage::pixel, reg) : resource{0};
+  };
+  const auto add = [&](uint32_t reg, uint32_t cell) {
+    const resource texture = bound(reg);
+    const resource_desc desc = texture != 0 ? dev->get_resource_desc(texture) : resource_desc();
+    if (texture == 0 || desc.type != resource_type::texture_2d || desc.texture.format != format::r11g11b10_float) {
+      other += " t" + std::to_string(reg) + (texture == 0 ? " nothing" : " " + std::to_string(desc.texture.width) + "x" +
+               std::to_string(desc.texture.height) + " format " + std::to_string(static_cast<uint32_t>(desc.texture.format)));
+      return;
+    }
+    sources[count++] = {reinterpret_cast<ID3D12Resource*>(texture.handle), cell};
+  };
+  const bool sum = data.pass == Pass::kLightSum;
+  if (!sum) {
+    // The mask: written by GXRend_CompositeShadowMask, with ray tracing by GXRend_CompositeSeparatedShadowMaskBlendPass2.
+    const resource mask = bound(32);
+    if (mask != 0 && format_to_default_typed(dev->get_resource_desc(mask).texture.format) == format::r8g8b8a8_unorm) {
+      for (uint32_t i = 0; i < 4; ++i)
+        sources[count++] = {reinterpret_cast<ID3D12Resource*>(mask.handle), i,
+                            {i == 0 ? 1.0f : 0.0f, i == 1 ? 1.0f : 0.0f, i == 2 ? 1.0f : 0.0f, i == 3 ? 1.0f : 0.0f}};
+    } else {
+      other += " t32 not the shadow mask";
+    }
+  }
+  add(6, sum ? 6 : 4);
+  add(7, sum ? 7 : 5);
+  static std::string logged[2];
+  static int left = 12;
+  if (std::string& last = logged[sum]; other != last && left > 0) {
+    last = other;
+    --left;
+    Log(reshade::log::level::info, "Problem report: " + PipelineName(data.current.handle) +
+                                       (other.empty() ? " has the expected textures." : " has other textures:" + other));
+  }
+  if (count == 0) return;
+  auto* const native = reinterpret_cast<ID3D12GraphicsCommandList*>(cmd_list->get_native());
+  erdlss::Marker(native, L"ERDLSS report light");
+  const viewport& vp = state->viewports[0];
+  if (g_report_light.Record(native, sources, count, static_cast<uint32_t>(vp.x + vp.width),
+                            static_cast<uint32_t>(vp.y + vp.height), g_frame.load()))
+    RestoreTaaState(cmd_list, data);
+}
+
+std::string ReportState();
 
 // Writes the last seconds as a zip for a bug report, on a thread of its own, then tells the development screen recorder
 // (flash_watch --moments) to do the same. Windows' notification sound says it is saved.
 void SaveReport() {
   static std::atomic<bool> busy{false};
   if (busy.exchange(true)) return;
+  g_report_thread.Wait();  // the last report's thread, already done
   SYSTEMTIME t;
   GetLocalTime(&t);
   wchar_t name[64];
   std::swprintf(name, 64, L"report_%04u%02u%02u_%02u%02u%02u.zip", t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond);
   SetReportState("Saving...");
-  std::thread([parts = g_light_watch.RingParts(), text = ReportText(), path = g_addon_dir / L"reports" / name] {
+  device* const dev = g_device.load();
+  const LUID adapter = dev != nullptr ? reinterpret_cast<ID3D12Device*>(dev->get_native())->GetAdapterLuid() : LUID();
+  g_report_thread.thread = std::thread([parts = g_light_watch.RingParts(), state = ReportState(), adapter,
+                                        path = g_addon_dir / L"reports" / name] {
     namespace report = erdlss::report;
     bool ok = false;
     try {
@@ -1694,15 +1855,18 @@ void SaveReport() {
         const std::string clean = report::Scrub(body, secrets);
         return report::Entry{file, {clean.begin(), clean.end()}};
       };
-      std::ifstream ini(g_ini_path);
-      std::stringstream settings;
-      settings << ini.rdbuf();
+      std::ostringstream text;
+      text << "Elden Ring DLSS problem report\n\nAdd-on: " << ERDLSS_VERSION
+           << "\nGame: " << report::FileVersion(report::ModulePath(nullptr))
+           << "\nReShade: " << report::FileVersion(report::ModulePath(reshade::internal::get_reshade_module_handle())) << "\n"
+           << report::System(adapter) << state << "Game settings: " << report::GameSettings(report::GameSettingsFile())
+           << "\nLoaded files: " << report::LoadedFiles() << "\n\nSettings\n";
+      if (std::ifstream ini(g_ini_path); ini.peek() != std::ifstream::traits_type::eof()) text << ini.rdbuf();
       // ReShade writes its log beside itself, which in the supported setup is beside the add-on.
       std::ifstream log(g_addon_dir / L"ReShade.log");
       if (!log) log = std::ifstream(report::ModulePath(reshade::internal::get_reshade_module_handle()).parent_path() / L"ReShade.log");
       std::vector<report::Entry> entries = {
-          entry("report.txt", text + "Loaded files: " + report::LoadedFiles() + "\n\nSettings\n" + settings.str()),
-          entry("log.txt", log ? report::PickLog(log) : "ReShade.log was not found.\n")};
+          entry("report.txt", text.str()), entry("log.txt", log ? report::PickLog(log) : "ReShade.log was not found.\n")};
       if (!parts.empty()) entries.push_back({"lighting.bin", erdlss::LightWatch::Join(parts)});
       ok = report::WriteZip(path, entries);
     } catch (const std::exception&) {  // out of memory or a file system error
@@ -1717,29 +1881,8 @@ void SaveReport() {
     }
     MessageBeep(ok ? MB_OK : MB_ICONHAND);
     busy = false;
-  }).detach();
+  });
 }
-
-// Particle pipelines after the TAA hold the render size in constants the named corrections don't know: on 2026-10-23
-// a scan found 128 places in 47 pipelines, among them the tile lighting's screenSize (VS b0 608) of every tessellated
-// effect, not only the point sprites'. The first draws of each particle pipeline scan its constant buffers b0-b3 for
-// the render size (width, height) or its reciprocal; the places found are set to the output size at that pipeline's
-// later draws, after the values are checked again (the first 40 are logged; half the render size is only logged).
-// Development switch: remote "psizes on|off".
-struct SizeSlot {
-  shader_stage stage = shader_stage::vertex;
-  uint32_t reg = 0, offset = 0;
-  bool reciprocal = false;
-};
-struct ParticleSlots {
-  int scans = 0;
-  std::vector<SizeSlot> slots;
-};
-std::mutex g_particle_slots_mutex;
-std::unordered_map<uint64_t, ParticleSlots> g_particle_slots;  // by pipeline
-std::atomic<bool> g_particle_sizes{true};
-std::atomic<uint64_t> g_particle_size_fixes{0};
-std::atomic<uint32_t> g_particle_size_lines{0};
 
 // The screen copy's rectangle of particle effects after the TAA (development switch: remote "prect on|off").
 std::atomic<bool> g_screen_rect_fix{true};
@@ -1757,73 +1900,6 @@ void NoteScreenRect(const std::string& name, const float* before, float sx, floa
                 before[0], before[1], before[2], before[3], before[0] / sx, before[1] / sy, before[2] / sx,
                 before[3] / sy);
   Log(reshade::log::level::info, text);
-}
-
-bool FixParticleSizes(command_list* cmd_list, uint64_t pipeline, const std::string& name, bool compute, float rw,
-                      float rh, float ow, float oh) {
-  if (!g_particle_sizes.load()) return false;
-  const auto near_pair = [](const float* v, float w, float h) {
-    return std::fabs(v[0] - w) <= 1.0f && std::fabs(v[1] - h) <= 1.0f;
-  };
-  const auto reciprocal_pair = [](const float* v, float w, float h) {
-    return v[0] > 0.0f && v[1] > 0.0f && std::fabs(v[0] * w - 1.0f) < 2e-3f && std::fabs(v[1] * h - 1.0f) < 2e-3f;
-  };
-  std::vector<SizeSlot> slots;
-  bool scan = false;
-  {
-    std::lock_guard lock(g_particle_slots_mutex);
-    ParticleSlots& p = g_particle_slots[pipeline];
-    scan = p.scans < 4;
-    if (scan) ++p.scans;
-    slots = p.slots;
-  }
-  if (scan) {
-    const std::vector<shader_stage> stages =
-        compute ? std::vector<shader_stage>{shader_stage::compute}
-                : std::vector<shader_stage>{shader_stage::vertex, shader_stage::pixel};
-    std::vector<float> v;
-    for (const shader_stage stage : stages)
-      for (uint32_t reg = 0; reg < 4; ++reg) {
-        if (!ReadBoundConstants(cmd_list, stage, reg, &v)) continue;
-        for (size_t i = 0; i + 1 < v.size(); ++i) {
-          if (i % 4 == 3) continue;  // a pair within one float4
-          const bool size = near_pair(&v[i], rw, rh), reciprocal = !size && reciprocal_pair(&v[i], rw, rh);
-          const bool half = !size && !reciprocal && near_pair(&v[i], rw * 0.5f, rh * 0.5f);
-          if (!size && !reciprocal && !half) continue;
-          const SizeSlot s = {stage, reg, static_cast<uint32_t>(i * 4), reciprocal};
-          const auto same = [&s](const SizeSlot& o) {
-            return o.stage == s.stage && o.reg == s.reg && o.offset == s.offset;
-          };
-          bool known = std::any_of(slots.begin(), slots.end(), same);
-          if (!known && !half) {
-            slots.push_back(s);
-            std::lock_guard lock(g_particle_slots_mutex);
-            std::vector<SizeSlot>& kept = g_particle_slots[pipeline].slots;
-            if (std::none_of(kept.begin(), kept.end(), same)) kept.push_back(s);
-          }
-          if (!known && g_particle_size_lines.fetch_add(1) < 40) {
-            char text[256];
-            std::snprintf(text, sizeof(text), "Particle constants: %s %s b%u +%u holds %s (%g, %g)%s", name.c_str(),
-                          stage == shader_stage::vertex ? "VS" : stage == shader_stage::pixel ? "PS" : "CS", reg,
-                          static_cast<unsigned>(i * 4),
-                          size ? "the render size" : reciprocal ? "the render size's reciprocal" : "half the render size",
-                          v[i], v[i + 1], half ? "; left as it is" : "; set to the output size");
-            Log(reshade::log::level::info, text);
-          }
-          ++i;  // the pair's second float
-        }
-      }
-  }
-  bool fixed = false;
-  for (const SizeSlot& s : slots)
-    fixed |= EditBoundConstants(cmd_list, s.stage, s.reg, s.offset, 2, [&](float* v) {
-      if (s.reciprocal ? !reciprocal_pair(v, rw, rh) : !near_pair(v, rw, rh)) return false;
-      v[0] = s.reciprocal ? 1.0f / ow : ow;
-      v[1] = s.reciprocal ? 1.0f / oh : oh;
-      return true;
-    });
-  if (fixed) ++g_particle_size_fixes;
-  return fixed;
 }
 
 // GPU predicates for the lists decided at submission: one 64-bit slot per list, 1 = after the TAA. An upload buffer
@@ -1865,6 +1941,7 @@ struct Predicates {
 };
 Predicates g_predicates;
 std::atomic<uint64_t> g_dual_lists{0}, g_dual_after{0}, g_dual_draws{0};
+std::atomic<uint64_t> g_edits_dropped{0};  // their memory had changed hands between the recording and the submission
 // Lists that landed on the side their (single) correction did not expect: uncorrected after the TAA, or corrected
 // before it. The first time a kind changes sides it is one of these; after that it is decided at submission.
 std::atomic<uint64_t> g_unhandled_after{0}, g_unhandled_before{0};
@@ -1922,9 +1999,6 @@ void CorrectPostPassImpl(command_list* cmd_list, CmdData& data, bool compute, Dr
         v[0] = v[1] = 1.0f;
         return true;
       });
-    if (name.find("_VFX_") != std::string::npos)
-      fixed |= FixParticleSizes(cmd_list, data.current.handle, name, true, std::round(out_w * sx),
-                                std::round(out_h * sy), out_w, out_h);
     if (fixed) ++g_post_fixes;
     return;
   }
@@ -1971,8 +2045,9 @@ void CorrectPostPassImpl(command_list* cmd_list, CmdData& data, bool compute, Dr
   }
   const bool particles = name.rfind("GXFfx", 0) == 0 || name.rfind("PS_VFX_", 0) == 0;
   // cbPostProcessCommon (b4, vertex or pixel shader): g_dynamicScreenPercentage, _Primary, _Prev, _PrevPrimary
-  // (bytes 0, 16, 32, 48), each followed by a texel size. Particles (often hundreds of draws) have none.
-  if (!particles)
+  // (bytes 0, 16, 32, 48), each followed by a texel size. Particles (often hundreds of draws) have none, and a material's
+  // b4 is cbInstanceData: matrices, whose values can look like a share.
+  if (!particles && !name.empty())
     for (const shader_stage stage : {shader_stage::vertex, shader_stage::pixel})
       fixed |= EditBoundConstants(cmd_list, stage, 4, 0, 14, [](float* v) {
         if (!IsShare(v[0]) || !IsShare(v[1]) || std::fabs(v[0] - v[4]) > 0.01f) return false;
@@ -2011,23 +2086,16 @@ void CorrectPostPassImpl(command_list* cmd_list, CmdData& data, bool compute, Dr
       v[0] = v[1] = 1.0f;
       return true;
     });
-    // VSCommonBuffer (vertex b0) of the point sprites: g_screenSize and g_recScreenSize (bytes 208, 216) and the
-    // tile lighting's screenSize (608: size and its reciprocal).
-    const auto render_size = [&](const float* v) {
-      return std::fabs(v[0] - std::round(out_w * sx)) <= 1.0f && std::fabs(v[1] - std::round(out_h * sy)) <= 1.0f;
-    };
-    // (The distortion's vertex constants have the same tile lighting screenSize at 608.)
-    if (name.find("PointSprite") != std::string::npos || name.find("distortion") != std::string::npos)
-      for (const uint32_t offset : name.find("PointSprite") != std::string::npos ? std::vector<uint32_t>{208u, 608u}
-                                                                                    : std::vector<uint32_t>{608u})
-        fixed |= EditBoundConstants(cmd_list, shader_stage::vertex, 0, offset, 4, [&](float* v) {
-          if (!render_size(v)) return false;
-          v[0] = out_w, v[1] = out_h, v[2] = 1.0f / out_w, v[3] = 1.0f / out_h;
-          return true;
-        });
-    // The render size anywhere else in their constants.
-    fixed |= FixParticleSizes(cmd_list, data.current.handle, name, false, std::round(out_w * sx),
-                              std::round(out_h * sy), out_w, out_h);
+    // VSCommonBuffer (vertex b0): g_screenSize and g_recScreenSize (bytes 208, 216) and the tile lighting's screenSize
+    // (608: size and its reciprocal). Effects whose vertex shader does not read b0, like the tessellated ones, are left
+    // alone by EditBoundConstants.
+    for (const uint32_t offset : {208u, 608u})
+      fixed |= EditBoundConstants(cmd_list, shader_stage::vertex, 0, offset, 4, [&](float* v) {
+        if (std::fabs(v[0] - std::round(out_w * sx)) > 1.0f || std::fabs(v[1] - std::round(out_h * sy)) > 1.0f)
+          return false;
+        v[0] = out_w, v[1] = out_h, v[2] = 1.0f / out_w, v[3] = 1.0f / out_h;
+        return true;
+      });
   }
   // The heat distortion's screen copy (PointSampleColor1 before each GXFfxdistortion* draw) copies one particle's
   // rectangle: a full-size viewport with a scissor in the scene's share. Scaled with g_resolveRectUV.
@@ -2361,6 +2429,8 @@ bool ReplaceTaa(command_list* cmd_list, CmdData& data, const float screen[2]) {
     return false;
   }
   rr_evaluation.Complete(g_dlss.feature_rr());
+  using Facts = erdlss::FrameFacts;
+  g_frame_state |= Facts::kDlss | (in.reset ? Facts::kDlssReset : 0u) | (g_dlss.feature_rr() ? Facts::kRr : 0u);
   if (g_dlss.feature_rr()) {
     data.rr_extent = GuideExtent(in_width, in_height);
     if (dump_rr_output) {
@@ -2491,6 +2561,7 @@ void FinishUpscale(command_list* cmd_list, CmdData& data) {
   cmd_list->copy_resource(g_output, scene);
   cmd_list->barrier(scene, resource_usage::copy_dest, scene_usage);
   cmd_list->barrier(g_output, resource_usage::copy_source, resource_usage::unordered_access);
+  g_frame_state |= erdlss::FrameFacts::kDlss | (dl.reset ? erdlss::FrameFacts::kDlssReset : 0u);
   g_last_upscale = g_frame.load();
   const uint64_t frames = ++g_dlss_frames;
   if (frames == 1 || frames % 3000 == 0) {
@@ -2694,6 +2765,7 @@ void DestroyRayGenRing(device* dev);
 
 void OnDestroyDevice(device* dev) {
   if (dev != g_device) return;
+  g_report_thread.Wait();
   g_rr_active = false;
   // A start that never finished keeps its thread (and NGX) to itself.
   const bool nvidia = g_nvidia_ready.load();
@@ -2732,6 +2804,11 @@ void OnDestroyDevice(device* dev) {
     g_rt_ao_copy_frame = 0;
   }
   g_report_picture.Shutdown();
+  g_report_light.Shutdown();
+  {
+    std::lock_guard zone_lock(g_zone_mutex);
+    g_zone_queries.Reset();
+  }
   DestroyMask(dev);
   if (g_mask_pipeline != 0) dev->destroy_pipeline(g_mask_pipeline);
   if (g_mask_layout != 0) dev->destroy_pipeline_layout(g_mask_layout);
@@ -3266,28 +3343,34 @@ void OnInitPipeline(device* dev, pipeline_layout layout, uint32_t count, const p
     g_material_vs[p.handle] = {std::move(name), layout, Contains(vs, "FC_GlobalTime"), Contains(vs, "g_forceParam")};
     break;
   }
-  if (!material) {
-    // The pixel (or compute) shader's name from its debug path (...\<name>.ppo.pdb, .cpo.pdb), for the corrections
-    // after the TAA and the pass log.
-    for (uint32_t i = 0; i < count; ++i) {
-      const bool compute = subobjects[i].type == pipeline_subobject_type::compute_shader;
-      if (subobjects[i].type != pipeline_subobject_type::pixel_shader && !compute) continue;
-      const auto* ps = static_cast<const shader_desc*>(subobjects[i].data);
-      if (ps == nullptr || ps->code == nullptr) break;
-      const std::string_view code(static_cast<const char*>(ps->code), ps->code_size);
-      const size_t end = code.find(compute ? ".cpo.pdb" : ".ppo.pdb");
-      if (end == std::string_view::npos) break;
-      const size_t start = code.find_last_of("\\/", end);
-      if (start == std::string_view::npos) break;
-      std::unique_lock lock(g_name_mutex);
-      g_pipeline_names[p.handle] = std::string(code.substr(start + 1, end - start - 1));
-      break;
-    }
+  PipelineShaders shaders;
+  for (uint32_t i = 0; i < count; ++i) {
+    const bool vertex = subobjects[i].type == pipeline_subobject_type::vertex_shader;
+    const bool compute = subobjects[i].type == pipeline_subobject_type::compute_shader;
+    if (subobjects[i].type != pipeline_subobject_type::pixel_shader && !vertex && !compute) continue;
+    const auto* shader = static_cast<const shader_desc*>(subobjects[i].data);
+    if (shader == nullptr || shader->code == nullptr) continue;
+    (vertex ? shaders.vertex : compute ? shaders.compute : shaders.pixel) =
+        erdlss::DeclaredRegisters(shader->code, shader->code_size);
+    if (material || vertex) continue;
+    // The name comes from the shader's debug path (...\<name>.ppo.pdb, .cpo.pdb), for the corrections after the TAA and
+    // the pass log.
+    const std::string_view code(static_cast<const char*>(shader->code), shader->code_size);
+    const size_t end = code.find(compute ? ".cpo.pdb" : ".ppo.pdb");
+    const size_t start = end == std::string_view::npos ? end : code.find_last_of("\\/", end);
+    if (start != std::string_view::npos) shaders.name = std::string(code.substr(start + 1, end - start - 1));
+  }
+  const bool sdr = shaders.name.find("SDR2SDR") != std::string::npos;
+  {
+    std::unique_lock lock(g_name_mutex);
+    g_pipeline_shaders[p.handle] = std::move(shaders);
   }
   const Pass pass = Classify(count, subobjects);
   if (pass == Pass::kOther) return;
   std::unique_lock lock(g_pipeline_mutex);
   g_pipelines[p.handle] = pass;
+  // GXSimple_BlendUI_F in HDR, GXSimple_BlendUI_SDR2SDR_F and GXSimple_BlendUI_Upsample_SDR2SDR_F in SDR.
+  if (pass == Pass::kBlendUi && !sdr) g_hdr_composites.insert(p.handle);
 }
 
 // While a problem report is kept: the time the driver takes for each pipeline (between these two events, on one thread), and
@@ -3323,7 +3406,7 @@ void OnDestroyPipeline(device* dev, pipeline p) {
   }
   {
     std::unique_lock lock(g_name_mutex);
-    g_pipeline_names.erase(p.handle);
+    g_pipeline_shaders.erase(p.handle);
   }
   {
     std::lock_guard lock(g_wind_mutex);
@@ -3338,6 +3421,7 @@ void OnDestroyPipeline(device* dev, pipeline p) {
   }
   std::unique_lock lock(g_pipeline_mutex);
   g_pipelines.erase(p.handle);
+  g_hdr_composites.erase(p.handle);
 }
 
 void OnBindIndexBuffer(command_list* cmd_list, resource buffer, uint64_t offset, uint32_t) {
@@ -3360,7 +3444,10 @@ void OnBindPipeline(command_list* cmd_list, pipeline_stage stages, pipeline p) {
   std::shared_lock lock(g_pipeline_mutex);
   const auto it = g_pipelines.find(p.handle);
   data->pass = it == g_pipelines.end() ? Pass::kOther : it->second;
-  if (data->pass == Pass::kBlendUi) data->has_ui = true;
+  if (data->pass == Pass::kBlendUi) {
+    data->has_ui = true;
+    g_output_hdr = g_hdr_composites.contains(p.handle);
+  }
 }
 
 // Logs the scene's render size whenever it changes (dynamic resolution experiments).
@@ -4420,8 +4507,8 @@ void OnExecuteCommandList(command_queue* queue, command_list* cmd_list) {
       device* const dev = cmd_list->get_device();
       for (const PendingEdit& e : data->edits) {
         void* mapped = nullptr;
-        if (!dev->map_buffer_region(e.buffer, e.offset, e.count * 4, map_access::write_only, &mapped)) continue;
-        std::memcpy(mapped, e.values, e.count * 4);
+        if (!dev->map_buffer_region(e.buffer, e.offset, e.count * 4, map_access::read_write, &mapped)) continue;
+        if (!ApplyPendingEdit(mapped, e)) ++g_edits_dropped;
         dev->unmap_buffer_region(e.buffer);
       }
     }
@@ -4508,12 +4595,31 @@ void LearnListKinds() {
                                        "the TAA.");
 }
 
-// Every named draw (no materials) of the frame, with its command list and thread, whether it follows an upscaled TAA
-// in its command list (corrected), and its viewport and targets as the game set them.
+// The registers a pipeline's shaders read, for the pass log: "vs b0 b8 ps b8 t1 t27".
+std::string RegisterText(uint64_t pipeline) {
+  std::string text;
+  for (const auto& [stage, name] :
+       {std::pair{shader_stage::vertex, " vs"}, {shader_stage::pixel, " ps"}, {shader_stage::compute, " cs"}}) {
+    const erdlss::ShaderRegisters r = RegistersOf(pipeline, stage);
+    if (r.known) text += name;
+    for (uint32_t i = 0; i < 32; ++i)
+      if (r.HasConstants(i)) text += " b" + std::to_string(i);
+    for (uint32_t i = 0; i < 64; ++i)
+      if (r.textures >> i & 1) text += " t" + std::to_string(i);
+  }
+  return text;
+}
+
+// Every draw of the frame but the materials nothing here changes, with its command list and thread, whether it follows an
+// upscaled TAA in its command list (corrected), its viewport and targets as the game set them, and what its shaders read.
 void LogPass(command_list* cmd_list, const CmdData& data, bool indirect = false, bool expanded = false) {
   if (g_passlog_frame.load() != g_frame.load()) return;
-  const std::string name = data.pass == Pass::kTaa ? "TempAA" : PipelineName(data.current.handle);
-  if (name.empty() && !indirect) return;
+  std::string name = data.pass == Pass::kTaa ? "TempAA" : PipelineName(data.current.handle);
+  if (name.empty()) {
+    if (!indirect && !data.post_fix && data.pass == Pass::kOther) return;
+    std::shared_lock lock(g_material_mutex);
+    if (const auto it = g_material_vs.find(data.current.handle); it != g_material_vs.end()) name = it->second.name;
+  }
   device* const dev = cmd_list->get_device();
   auto* const state = cmd_list->get_private_data<state_tracking>();
   char text[448];
@@ -4556,7 +4662,8 @@ void LogPass(command_list* cmd_list, const CmdData& data, bool indirect = false,
                 data.dual ? " dual" : "", expanded ? " indirect expanded to target" : indirect ? " indirect" : "");
   // OnExecuteCommandList takes the kind lock before the log lock. Never do the reverse here.
   std::lock_guard lock(g_passlog_mutex);
-  if (g_passlog_frame.load() == g_frame.load()) g_passlog.emplace_back(std::string(text) + tail);
+  if (g_passlog_frame.load() == g_frame.load())
+    g_passlog.emplace_back(std::string(text) + tail + "  reads" + RegisterText(data.current.handle));
 }
 
 // Rain and falling particles are issued with ExecuteIndirect. ReShade's D3D12 event does not
@@ -4950,6 +5057,33 @@ void OnPostPass(command_list* cmd_list, CmdData& data) {
   if (data.pass == Pass::kBlendUi && g_upscale_at_composite) FinishUpscale(cmd_list, data);
 }
 
+// The light of one of the game's environment-map zones (GXEnvMapRegion[Box]), drawn inside an occlusion query that nothing
+// reads. Some seconds after loading, the zone around the camera can come out black or too dark for a few frames, in the game
+// without the add-on too, although everything the draw reads is right then. Inside a query it never did (docs/recon.md, "The
+// lighting of a frame"). Returns false if the game should draw it.
+template <typename Draw>
+bool ZoneDraw(command_list* cmd_list, Draw draw) {
+  if (!g_config.light_zone_fix) return false;
+  constexpr uint32_t kQueries = 256;
+  ID3D12QueryHeap* heap = nullptr;
+  uint32_t query = 0;
+  {
+    std::lock_guard lock(g_zone_mutex);
+    if (g_zone_queries == nullptr) {
+      const D3D12_QUERY_HEAP_DESC desc = {D3D12_QUERY_HEAP_TYPE_OCCLUSION, kQueries, 0};
+      auto* const dev = reinterpret_cast<ID3D12Device*>(cmd_list->get_device()->get_native());
+      if (FAILED(dev->CreateQueryHeap(&desc, IID_PPV_ARGS(&g_zone_queries)))) return false;
+    }
+    heap = g_zone_queries.Get();
+    query = static_cast<uint32_t>(g_zone_draws++ % kQueries);
+  }
+  auto* const native = reinterpret_cast<ID3D12GraphicsCommandList*>(cmd_list->get_native());
+  native->BeginQuery(heap, D3D12_QUERY_TYPE_OCCLUSION, query);
+  draw(native);
+  native->EndQuery(heap, D3D12_QUERY_TYPE_OCCLUSION, query);
+  return true;
+}
+
 bool OnDrawIndexed(command_list* cmd_list, uint32_t index_count, uint32_t instance_count, uint32_t first_index,
                    int32_t vertex_offset, uint32_t first_instance) {
   auto* const data = cmd_list->get_private_data<CmdData>();
@@ -4959,19 +5093,16 @@ bool OnDrawIndexed(command_list* cmd_list, uint32_t index_count, uint32_t instan
   ProfileWork(cmd_list, *data, 1);
   WatchLight(cmd_list, *data, false, index_count, instance_count);
   if (g_burst_armed.load()) CheckBurst(PipelineName(data->current.handle));
-  if (data->pass == Pass::kSsrWater && BeforeTaaList(*data))
-    SsrWaterDraw(cmd_list, [&](ID3D12GraphicsCommandList* native) {
-      native->DrawIndexedInstanced(index_count, instance_count, first_index, vertex_offset, first_instance);
-    });
+  const auto draw = [&](ID3D12GraphicsCommandList* native) {
+    native->DrawIndexedInstanced(index_count, instance_count, first_index, vertex_offset, first_instance);
+  };
+  if (data->pass == Pass::kSsrWater && BeforeTaaList(*data)) SsrWaterDraw(cmd_list, draw);
   if (data->pass == Pass::kForward && BeforeTaaList(*data)) SsrLitDraw(cmd_list, *data);
   DrawFix fix;
   if (data->post_fix) CorrectPostPass(cmd_list, *data, false, &fix);
   OnPostPass(cmd_list, *data);
-  if ((fix.viewport || fix.scissor) &&
-      DualDraw(cmd_list, *data, fix, [&](ID3D12GraphicsCommandList* native) {
-        native->DrawIndexedInstanced(index_count, instance_count, first_index, vertex_offset, first_instance);
-      }))
-    return true;
+  if ((fix.viewport || fix.scissor) && DualDraw(cmd_list, *data, fix, draw)) return true;
+  if (data->pass == Pass::kLightZone) return ZoneDraw(cmd_list, draw);
   if (data->pass == Pass::kBlendUi) return false;
   if (g_tree_end.load() != 0) TreeDumpDraw(cmd_list, *data, instance_count);
   if ((g_config.wind_motion || g_config.npc_motion) && g_wind_ready.load() &&
@@ -5277,6 +5408,11 @@ bool OnDraw(command_list* cmd_list, uint32_t vertex_count, uint32_t instance_cou
   ProfileWork(cmd_list, *data, 1);
   WatchLight(cmd_list, *data, false, vertex_count, instance_count);
   if (g_burst_armed.load()) CheckBurst(PipelineName(data->current.handle));
+  const auto draw = [&](ID3D12GraphicsCommandList* native) {
+    native->DrawInstanced(vertex_count, instance_count, first_vertex, first_instance);
+  };
+  if ((data->pass == Pass::kLightAmbient || data->pass == Pass::kLightSum) && g_light_watch.active())
+    LightForReport(cmd_list, *data);
   // Object-only motion blur only while the game's motion blur runs (its passes are skipped when it is off).
   if (data->pass == Pass::kMotionBlur) g_blur_frame = g_frame.load();
   if (data->pass == Pass::kCameraMotion && g_config.object_blur && BlurRunning() &&
@@ -5318,11 +5454,7 @@ bool OnDraw(command_list* cmd_list, uint32_t vertex_count, uint32_t instance_cou
   if (BeforeTaaList(*data)) {
     if (data->pass == Pass::kDepthHalf && SsrWanted()) NoteHalfDepth(cmd_list);
     if (data->pass == Pass::kSsrConvert) StartSsrChain(cmd_list, *data);
-    if ((data->pass == Pass::kSsrDown || data->pass == Pass::kSsrBlur) &&
-        SsrMipDraw(cmd_list, *data, [&](ID3D12GraphicsCommandList* native) {
-          native->DrawInstanced(vertex_count, instance_count, first_vertex, first_instance);
-        }))
-      return true;
+    if ((data->pass == Pass::kSsrDown || data->pass == Pass::kSsrBlur) && SsrMipDraw(cmd_list, *data, draw)) return true;
   }
   if (data->pass == Pass::kTaa && vertex_count == 3 && instance_count == 1) {
     data->has_taa = true;
@@ -5338,10 +5470,7 @@ bool OnDraw(command_list* cmd_list, uint32_t vertex_count, uint32_t instance_cou
   }
   DrawFix fix;
   if (data->post_fix) CorrectPostPass(cmd_list, *data, false, &fix);
-  if ((fix.viewport || fix.scissor) &&
-      DualDraw(cmd_list, *data, fix, [&](ID3D12GraphicsCommandList* native) {
-        native->DrawInstanced(vertex_count, instance_count, first_vertex, first_instance);
-      })) {
+  if ((fix.viewport || fix.scissor) && DualDraw(cmd_list, *data, fix, draw)) {
     OnPostPass(cmd_list, *data);
     return true;
   }
@@ -5352,6 +5481,7 @@ bool OnDraw(command_list* cmd_list, uint32_t vertex_count, uint32_t instance_cou
     SetSharpenStrength(cmd_list, g_config.sharpen_strength);
   }
   OnPostPass(cmd_list, *data);
+  if (data->pass == Pass::kLightZone) return ZoneDraw(cmd_list, draw);
   if (data->pass == Pass::kToneMap && !g_config.chromatic_aberration) RemoveChromaticAberration(cmd_list);
   if (data->pass == Pass::kBlendUi && instance_count == 1 && g_fg.attached() && !g_upscale_at_composite)
     CaptureUi(cmd_list, *data, vertex_count, instance_count, first_vertex, first_instance);
@@ -5412,6 +5542,7 @@ void OnDestroyResource(device* dev, resource res) {
     std::erase_if(g_upload_buffers, [res](const UploadBuffer& b) { return b.buffer == res; });
   }
   if (res == 0) return;
+  g_light_watch.Forget(res.handle);
   std::lock_guard lock(g_resource_cache_mutex);
   bool invalidated = false;
   for (auto* cached : {&g_depth, &g_depth_copy, &g_motion_src, &g_emissive, &g_half_depth, &g_taa_source}) {
@@ -5961,7 +6092,13 @@ const char* ColorSpaceName(color_space cs) {
   }
 }
 
-std::atomic<color_space> g_output_space{color_space::unknown};
+std::atomic<color_space> g_output_space{color_space::unknown};  // by ReShade's tag
+
+// The game can switch the display to HDR past the swap chain, and ReShade's tag then stays at sRGB. Its last pass knows.
+color_space OutputSpace() {
+  const color_space tag = g_output_space;
+  return tag == color_space::srgb_nonlinear && g_output_hdr ? color_space::hdr10_st2084 : tag;
+}
 
 // Logs the game's output whenever it changes, e.g. when HDR is switched in the game's options.
 void LogOutputMode(swapchain* sc) {
@@ -5970,8 +6107,8 @@ void LogOutputMode(swapchain* sc) {
   const resource back_buffer = sc->get_current_back_buffer();
   if (back_buffer == 0) return;
   const format fmt = sc->get_device()->get_resource_desc(back_buffer).texture.format;
-  const color_space space = sc->get_color_space();
-  g_output_space = space;
+  g_output_space = sc->get_color_space();
+  const color_space space = OutputSpace();
   if (fmt == last_format && space == last_space) return;
   last_format = fmt;
   last_space = space;
@@ -6026,16 +6163,12 @@ bool GamePresent(command_queue* queue, swapchain* sc) {
 }
 
 // The state a bug report needs, in words. Runs on the presenting thread.
-std::string ReportText() {
-  namespace report = erdlss::report;
+std::string ReportState() {
   std::ostringstream out;
-  out << "Elden Ring DLSS problem report\n\nAdd-on: " << ERDLSS_VERSION
-      << "\nGame: " << report::FileVersion(report::ModulePath(nullptr))
-      << "\nReShade: " << report::FileVersion(report::ModulePath(reshade::internal::get_reshade_module_handle())) << "\n";
-  if (device* const dev = g_device.load())
-    out << report::System(reinterpret_cast<ID3D12Device*>(dev->get_native())->GetAdapterLuid());
   out << "Output: " << g_render_width << "x" << g_render_height << ", scene rendered at " << g_input_width << "x"
-      << g_input_height << ", " << ColorSpaceName(g_output_space) << "\n";
+      << g_input_height << ", " << ColorSpaceName(OutputSpace());
+  if (OutputSpace() != g_output_space) out << " (ReShade's tag: " << ColorSpaceName(g_output_space) << ")";
+  out << "\n";
   out << "DLSS: " << (DlssEnabled() ? "on" : "off") << (g_dlss_paused ? " (paused)" : "") << ", " << DlssStatus() << "\n";
   out << "Ray Reconstruction: " << (g_rr_active ? "running" : "not running") << "; the game's ray tracing: "
       << (RayTracingActive() ? "on" : "off") << "\n";
@@ -6046,8 +6179,30 @@ std::string ReportText() {
     std::lock_guard lock(g_info_mutex);
     out << g_taa_info << "\n";
   }
-  out << "Recorder: " << g_light_watch.Status() << (g_report_picture.failed() ? "; no brightness pictures" : "") << "\n";
+  {
+    std::lock_guard lock(g_report_mutex);
+    out << "ReShade effects: " << g_report_effects << "\n";
+  }
+  out << "Corrections after DLSS: " << g_post_fixes << " passes; " << g_edits_dropped
+      << " constants dropped because their memory had gone to another pass\n";
+  out << "Light zones: " << g_zone_draws << " draws inside a query\n";
+  out << "Recorder: " << g_light_watch.Status() << (g_report_picture.failed() ? "; no brightness pictures" : "")
+      << (g_report_light.failed() ? "; no pictures of the light" : "") << "\n";
   return out.str();
+}
+
+// The names of the ReShade effects that are on: they change the finished image.
+std::string EffectsInUse(effect_runtime* runtime) {
+  std::string names;
+  int count = 0;
+  runtime->enumerate_techniques(nullptr, [&](effect_runtime* rt, effect_technique technique) {
+    if (!rt->get_technique_state(technique)) return;
+    char name[128] = {};
+    rt->get_technique_name(technique, name);
+    names += (count++ == 0 ? "" : ", ") + std::string(name);
+  });
+  if (count == 0) return "none on";
+  return (runtime->get_effects_state() ? std::to_string(count) + " on: " : "switched off, else " + std::to_string(count) + ": ") + names;
 }
 
 void OnPresent(command_queue* queue, swapchain* sc, const rect*, const rect*, uint32_t, const rect*) {
@@ -6073,18 +6228,33 @@ void OnPresent(command_queue* queue, swapchain* sc, const rect*, const rect*, ui
   if (last.QuadPart != 0)
     g_frame_time_ms = static_cast<float>(1000.0 * (now.QuadPart - last.QuadPart) / frequency.QuadPart);
   last = now;
+  const uint32_t frame_state = g_frame_state.exchange(0);
   if (g_light_watch.active()) {
-    float values[5];
+    erdlss::FrameFacts facts;
     {
       std::lock_guard lock(g_scene_mutex);
-      std::memcpy(values, g_scene.camera, sizeof(g_scene.camera));
-      values[3] = g_scene.exposure;
-      values[4] = g_scene.pre_exposure;
+      static_assert(sizeof(facts.camera) == sizeof(g_scene.camera));
+      std::memcpy(facts.camera, g_scene.camera, sizeof(facts.camera));
+      facts.exposure = g_scene.exposure;
+      facts.pre_exposure = g_scene.pre_exposure;
     }
+    facts.state = frame_state | g_fg.FrameState() * erdlss::FrameFacts::kFgScene;
+    facts.width = static_cast<uint16_t>(g_input_width.load());
+    facts.height = static_cast<uint16_t>(g_input_height.load());
     g_report_picture.Collect(frame, [](uint64_t at, const uint8_t* tiles) {
       g_light_watch.Picture(at, tiles, erdlss::ReportPicture::kWidth, erdlss::ReportPicture::kHeight);
     });
-    g_light_watch.EndFrame(frame, static_cast<double>(now.QuadPart) / frequency.QuadPart, values);
+    g_report_light.Collect(frame, [](uint64_t at, const uint8_t* tiles, uint8_t cells) {
+      g_light_watch.Parts(at, tiles, erdlss::ReportLight::kWidth, erdlss::ReportLight::kHeight, cells);
+    });
+    g_light_watch.Recheck([dev = queue->get_device()](uint64_t buffer, uint64_t offset, std::vector<uint8_t>& bytes) {
+      void* mapped = nullptr;
+      if (!dev->map_buffer_region({buffer}, offset, bytes.size(), map_access::read_only, &mapped)) return false;
+      std::memcpy(bytes.data(), mapped, bytes.size());
+      dev->unmap_buffer_region({buffer});
+      return true;
+    });
+    g_light_watch.EndFrame(frame, static_cast<double>(now.QuadPart) / frequency.QuadPart, facts);
   }
   // Not with Alt, Ctrl or Shift held: Alt+F9 is the NVIDIA App's record shortcut.
   const bool modifier =
@@ -6113,6 +6283,8 @@ void OnPresent(command_queue* queue, swapchain* sc, const rect*, const rect*, ui
   const uint64_t passlog = g_passlog_frame.load();
   if (passlog != 0 && frame > passlog) {
     std::lock_guard lock(g_passlog_mutex);
+    std::error_code ec;
+    fs::create_directories(g_addon_dir / L"shots", ec);
     std::ofstream out(g_addon_dir / L"shots" / L"passlog.txt");
     out << "frame " << passlog << ", render scale " << g_config.render_scale << ", rendering "
         << g_input_width.load() << "x" << g_input_height.load() << "\n";
@@ -6149,7 +6321,7 @@ std::string CaptureScreenshot(effect_runtime* runtime, const std::string& name) 
   std::ofstream(dir / (name + ".bin"), std::ios::binary).write(reinterpret_cast<const char*>(pixels.data()),
                                                                static_cast<std::streamsize>(pixels.size()));
   std::ofstream(dir / (name + ".txt")) << width << " " << height << " " << static_cast<int>(fmt) << " "
-                                       << static_cast<int>(g_output_space.load()) << "\n";
+                                       << static_cast<int>(OutputSpace()) << "\n";
   return "saved shots/" + name + ".bin";
 }
 
@@ -6163,6 +6335,11 @@ void FinishRemote(const std::string& request, const std::string& result) {
 // result goes to remote.done.
 void OnReshadePresent(effect_runtime* runtime) {
   if (runtime->get_device() != g_device) return;
+  if (g_light_watch.active() && g_frame.load() % 64 == 0) {
+    std::string effects = EffectsInUse(runtime);
+    std::lock_guard lock(g_report_mutex);
+    g_report_effects = std::move(effects);
+  }
   // The ported grass path (mode 1) or the stream-output path for everything (mode 0); then the stream-output path for
   // trees (mode 1) or characters, if the full one is not running.
   if (g_config.wind_motion && !(g_config.wind_mode == 1 ? g_port_ready.load() : g_wind_ready.load()) &&
@@ -6637,18 +6814,6 @@ void OnReshadePresent(effect_runtime* runtime) {
     if (!arg.empty()) g_indirect_fx = arg != "off" && arg != "0";
     result = std::string("weather correction ") + (g_indirect_fx.load() ? "on" : "off") + ", expanded " +
              std::to_string(g_weather_draws.load()) + " draws";
-  } else if (command == "psizes") {
-    // psizes on|off: the scanned render-size constants of particles after the TAA (FixParticleSizes)
-    if (!arg.empty()) g_particle_sizes = arg != "off";
-    size_t pipelines = 0, places = 0;
-    {
-      std::lock_guard lock(g_particle_slots_mutex);
-      pipelines = g_particle_slots.size();
-      for (const auto& [pipeline, p] : g_particle_slots) places += p.slots.size();
-    }
-    result = std::string("particle sizes ") + (g_particle_sizes.load() ? "on" : "off") + ": " +
-             std::to_string(pipelines) + " pipelines scanned, " + std::to_string(places) + " places, " +
-             std::to_string(g_particle_size_fixes.load()) + " draws corrected";
   } else if (command == "dualrule") {
     if (!arg.empty()) g_dual_rule = std::clamp(std::atoi(arg.c_str()), 0, 3);
     result = "dual rule " + std::to_string(g_dual_rule.load());
@@ -6969,8 +7134,9 @@ void OnOverlay(effect_runtime* runtime) {
       SaveConfig();
     }
     ImGui::TextWrapped("Leave this on while you play. Right after you see the problem, press %s or the button below: it writes "
-                       "one zip file to attach to a bug report. The zip holds versions, settings, log lines, lighting data and "
-                       "a tiny grey brightness picture of each frame. Your Windows user name is taken out. Nothing is sent "
+                       "one zip file for a bug report. Attach it to a GitHub issue, or post a link to it on Nexus, which takes no "
+                       "files. The zip holds versions, settings, log lines, lighting data and "
+                       "tiny grey brightness pictures of each frame. Your Windows user name is taken out. Nothing is sent "
                        "anywhere. Turn it off when you are done: it costs a little performance.",
                        g_report_key == VK_F8 ? "F8" : ("key " + std::to_string(g_report_key)).c_str());
     if (keep && ImGui::Button("Save a report now")) g_report_wanted = true;

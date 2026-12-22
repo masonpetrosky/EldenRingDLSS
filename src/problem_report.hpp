@@ -40,6 +40,29 @@ inline std::wstring Wide(std::string_view text) {
   return out;
 }
 
+// The game's own graphics settings, from its settings file: every value but the resolutions.
+inline std::string GameSettings(const std::filesystem::path& file) {
+  std::ifstream in(file, std::ios::binary);
+  std::string text;
+  for (char c = 0; in.get(c);)
+    if (c > 0) text += c;  // UTF-16, but the settings are plain ASCII
+  std::string out;
+  for (size_t close = 0; (close = text.find("</", close)) != std::string::npos; close += 2) {
+    const size_t end = text.find('>', close), open = text.rfind('>', close);
+    if (end == std::string::npos || open == std::string::npos) break;
+    const std::string name = text.substr(close + 2, end - close - 2);
+    if (name == "config" || name.rfind("Resolution", 0) == 0) continue;
+    out += (out.empty() ? "" : ", ") + name + " " + text.substr(open + 1, close - open - 1);
+  }
+  return out.empty() ? "not found" : out;
+}
+
+inline std::filesystem::path GameSettingsFile() {
+  wchar_t folder[MAX_PATH] = {};
+  const DWORD size = GetEnvironmentVariableW(L"APPDATA", folder, MAX_PATH);
+  return std::filesystem::path(size < MAX_PATH ? folder : L"") / L"EldenRing" / L"GraphicsConfig.xml";
+}
+
 // Text that must not leave the PC, and what stands in its place.
 struct Secret {
   std::wstring text, instead;

@@ -9,10 +9,10 @@ docs below. This repository is public, so per-machine notes, player reports and 
 - A ReShade add-on (D3D12, C++) loaded offline through me3. It replaces Elden Ring's TAA with DLSS or Ray
   Reconstruction (RR), and adds motion vectors for foliage, trees and characters, native-size water reflections, our own
   shadow and AO rays, Reflex and optional Frame Generation (FG).
-- Released: **0.4.4** (2026-12-21, tag `v0.4.4`) on GitHub and Nexus 11315. Needs ReShade 6.9.1 with full
+- Released: **0.4.5** (2026-12-21, tag `v0.4.5`) on GitHub and Nexus 11315. Needs ReShade 6.9.1 with full
   add-on support (API 21); ships DLSS 310.9.16. Tested on game 1.17.2 (`eldenring.exe` 2.7.2.0).
-- 0.4.4 added separate SR and RR model selection and the FG UI option, and removed old development commands. What its zip
-  passed in the game, and what was not covered: `docs/handoff.md`, first section.
+- 0.4.5 added problem reports (F8 saves a zip), works around light that drops out after loading (`LightZoneFix`) and corrects only
+  the constants a pass reads. What its zip passed in the game, and what was not covered: `docs/handoff.md`, first section.
 
 ## Where to look
 
@@ -22,7 +22,7 @@ Search the long documents by heading and read only the section you need.
 | --- | --- |
 | Latest release checks and what to retest | `docs/handoff.md`, down to "Historical notes" (the rest is October 2026) |
 | Player symptoms, first checks, reporting | `docs/support.md` |
-| Reading a player's report zip | `python tools/light_watch.py <report.zip>`; `docs/handoff.md`, "problem reports" |
+| Reading a player's report zip | `python tools/light_watch.py <report.zip>`; `docs/handoff.md`, "Problem reports" |
 | TAA inputs, upscaling, wind and character motion, water, FG, particles | `docs/recon.md` (94 KB) |
 | Ray tracing, RR, our ray generation shaders, GPU profile | `docs/raytracing.md` (40 KB) |
 | Settings, limits, building, installing | `README.md` |
@@ -55,8 +55,13 @@ pwsh tools/package.ps1                                         # release zip in 
   replacement missing. RR needs the game's own ray tracing on.
 - The remote's `dlss` without an argument switches DLSS **off**. F9 saves `Enabled` to the ini, so check `Enabled=1` before
   measuring. Texture mip bias changes need a restart.
-- ReShade.log and capture tags can call an HDR image SDR: the game switches to HDR after the title screen. Decode a flat
-  grey shot as PQ. A RenderDoc session leaves HDR off in the game's settings.
+- ReShade's tag can call an HDR image SDR: the game switches to HDR after the title screen, past the swap chain. Since 0.4.5 the
+  log, reports and capture tags go by the game's last pass; older ones do not, so decode a flat grey shot as PQ. A RenderDoc
+  session leaves HDR off in the game's settings.
+- A bound register the shader does not declare still holds some earlier pass's memory. Check `src/shader_registers.hpp` before editing
+  or reading constants by slot.
+- Faults can come in stretches: the light drop-out showed in 15 of 17 starts in one hour and in 1 of 10 after it. Mix starts with and
+  without a change and compare only within the same stretch.
 - Wind gusts change motion within frames, so A/B foliage by alternating frames (`treebatch alternate`), not by separate dumps.
 - For "this draw gets no motion", first check that it reaches the path at all (`npctest`, `vegstats`), then its rules.
 - Effects drawn at the wrong place while upscaling: a screen-size or rectangle constant, or a command list on the wrong
@@ -74,11 +79,13 @@ pwsh tools/package.ps1                                         # release zip in 
 
 ## Open
 
-1. Watch for player reports on 0.4.4 (Nexus posts, GitHub issues). For faults we cannot reproduce, ask for a report zip instead of
-   hunting them in long play sessions. The next release needs one short in-game check of it (`docs/handoff.md`, first section).
-2. Brief dark flashes at high frame rates: no reliable reproducer, so claim no fix (`docs/support.md`). Record suspects with
+1. **Next: the picture at 50%.** Soft shadow edges on grass shimmer, and some far trees show combs and slanted lines (`docs/handoff.md`,
+   "Known, not fixed"). Start with the raw shadow mask per jitter position and the game's dither of far trees (`g_DitherTexture`, t38).
+2. Watch for player reports on 0.4.5 (Nexus posts, GitHub issues). For faults we cannot reproduce, ask for a report zip instead of
+   hunting them in long play sessions.
+3. Brief dark flashes at high frame rates: no reliable reproducer, so claim no fix (`docs/support.md`). Record suspects with
    `tools/flash_watch`; Mistwood is the next place to try.
-3. Shadows that step now and then at Summonwater Village, separate from the game's own static HDR dither grid (`docs/raytracing.md`).
-4. Waiting for affected systems: Proton startup (issue #1) and Proton FG, DSR on laptops, other loaders.
-5. The Limgrave forest measured 48.8 fps on 2026-10-21 (4K, 50%, ray tracing Maximum); our rays through foliage were the
+4. Shadows that step now and then at Summonwater Village, separate from the game's own static HDR dither grid (`docs/raytracing.md`).
+5. Waiting for affected systems: Proton startup (issue #1) and Proton FG, DSR on laptops, other loaders.
+6. The Limgrave forest measured 48.8 fps on 2026-10-21 (4K, 50%, ray tracing Maximum); our rays through foliage were the
    largest saving left (`docs/raytracing.md`, "GPU profile").

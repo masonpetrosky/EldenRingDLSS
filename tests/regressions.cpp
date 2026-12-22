@@ -3,6 +3,11 @@
 // SPDX-License-Identifier: MIT
 #include "../src/addon.cpp"
 #include "../src/model_log.hpp"
+#include "kTestNone50.h"
+#include "kTestNone60.h"
+#include "kTestRegisters50.h"
+#include "kTestRegisters51.h"
+#include "kTestRegisters60.h"
 
 #include <DirectXPackedVector.h>
 #include <dxgi1_6.h>
@@ -80,21 +85,34 @@ void CheckLightWatch(const fs::path& path) {
     for (uint32_t light = 0; light < 4; ++light) {
       if (light == 2 && frame >= 100 && frame < 105) continue;
       erdlss::LightConstants c;
+      c.buffer = light + 1;
       c.reg = 4;
       c.recorded.assign(64, static_cast<uint8_t>(light + 1));
       c.submitted = c.recorded;
       if (light == 1 && frame == 150) c.submitted[8] = 99;
-      draws.push_back({"GXLightAcc_DPointLight", frame, 36, 1, {c}});
+      draws.push_back({"GXLightAcc_DPointLight", frame, 36, 1, {c}, {{0, 7}, {5, frame < 120 ? 8u : 9u}}});
     }
-    draws.push_back({"ToneMap_Test", frame, 3, 1, {}, {7, 8}});
+    draws.push_back({"ToneMap_Test", frame, 3, 1, {}});
     watch.Submit(draws, frame);
-    watch.EndFrame(frame, 1000.0 + frame / 100.0, {1, 2, 3, 4, 5});
+    // At the frame's end the third light's constants have changed once; the first light's buffer is gone by then.
+    if (frame == 160) watch.Forget(1);
+    watch.Recheck([frame](uint64_t buffer, uint64_t, std::vector<uint8_t>& bytes) {
+      Check(frame != 160 || buffer != 1, "never read a destroyed buffer");
+      if (buffer == 4) return false;  // not readable any more
+      std::fill(bytes.begin(), bytes.end(), static_cast<uint8_t>(buffer));
+      if (buffer == 2 && frame == 150) bytes[8] = 99;
+      if (buffer == 3 && frame == 160) bytes[12] = 55;
+      return true;
+    });
+    watch.EndFrame(frame, 1000.0 + frame / 100.0, {{1, 2, 3}, 4, 5});
   }
   const std::string status = watch.Stop();
-  Check(!watch.active() && status.rfind("stopped, 200 frames, 995 passes, 1 constants changed", 0) == 0, status.c_str());
+  Check(!watch.active() &&
+            status.rfind("stopped, 200 frames, 995 passes, 1 constants changed before submission, 1 after it, ", 0) == 0,
+        status.c_str());
   std::ifstream in(path, std::ios::binary);
   char magic[4] = {};
-  Check(in.read(magic, 4) && std::string_view(magic, 4) == "LWT4", "the recording must start with its mark");
+  Check(in.read(magic, 4) && std::string_view(magic, 4) == "LWT5", "the recording must start with its mark");
 
   // Kept in memory: only the last half second, with the names of passes and pipelines from before it.
   watch.StartRing(0.5);
@@ -103,7 +121,7 @@ void CheckLightWatch(const fs::path& path) {
   for (uint64_t frame = 0; frame < 200; ++frame) {
     watch.Submit({{"GXLightAcc_DPointLight", frame, 36, 1, {}}}, frame);
     if (frame == 180) watch.Pipeline("Late_Material", 1001.795, 12.5f, 3.0f);
-    watch.EndFrame(frame, 1000.0 + frame / 100.0, {1, 2, 3, 4, 5});
+    watch.EndFrame(frame, 1000.0 + frame / 100.0, {{1, 2, 3}, 4, 5});
   }
   const std::vector<LightWatch::Part> parts = watch.RingParts();
   Check(parts.size() >= 51 && parts.size() <= 52, "the ring must hold its seconds and no more");
@@ -143,6 +161,12 @@ void CheckReportPicture() {
   ComPtr<ID3D12GraphicsCommandList> list;
   ComPtr<ID3D12Fence> fence;
   ComPtr<ID3D12Resource> scene, upload;
+  // With Windows' Graphics Tools installed, D3D12's own checks watch the commands, also on the GPU.
+  ComPtr<ID3D12Debug1> debug;
+  if (SUCCEEDED(D3D12GetDebugInterface(IID_PPV_ARGS(&debug)))) {
+    debug->EnableDebugLayer();
+    debug->SetEnableGPUBasedValidation(TRUE);
+  }
   const D3D12_COMMAND_QUEUE_DESC queue_desc = {};
   Check(SUCCEEDED(D3D12CreateDevice(nullptr, D3D_FEATURE_LEVEL_12_0, IID_PPV_ARGS(&device))) &&
             SUCCEEDED(device->CreateCommandQueue(&queue_desc, IID_PPV_ARGS(&queue))) &&
@@ -208,7 +232,71 @@ void CheckReportPicture() {
   picture.Collect(40, take);
   picture.Collect(41, take);
   Check(taken.size() == 2 && taken[1] == 11 && right, "each picture once, with a tenth of a stop per step");
+  // More frames than slots, each in a list of its own, as in the game.
+  for (uint64_t frame = 100; frame < 130; ++frame) {
+    Check(SUCCEEDED(allocator->Reset()) && SUCCEEDED(list->Reset(allocator.Get(), nullptr)) &&
+              picture.Record(list.Get(), scene.Get(), frame) && SUCCEEDED(list->Close()), "record one frame's picture");
+    queue->ExecuteCommandLists(1, lists);
+    Check(SUCCEEDED(queue->Signal(fence.Get(), frame)) && SUCCEEDED(fence->SetEventOnCompletion(frame, nullptr)),
+          "run one frame's picture");
+    picture.Collect(frame, take);
+  }
+  picture.Collect(200, take);
+  Check(taken.size() == 32 && taken[2] == 100 && taken[31] == 129 && right, "a picture of every frame, in order");
+
+  // The small pictures of the light, by a pixel shader: a channel, the brightness, and a scene in a quarter of its texture.
+  erdlss::ReportLight light;
+  using Source = erdlss::ReportLight::Source;
+  const Source whole[] = {{scene.Get(), 0, {1, 0, 0, 0}}, {scene.Get(), 4}}, quarter[] = {{scene.Get(), 7}}, buffers[] = {{upload.Get(), 1}};
+  std::vector<uint64_t> lit;
+  right = true;
+  const auto take_light = [&](uint64_t frame, const uint8_t* tiles, uint8_t cells) {
+    lit.push_back(frame);
+    right = right && cells == ((1 << 0) | (1 << 4) | (1 << 7));
+    for (uint32_t y = 0; y < 18; ++y)
+      for (uint32_t x = 0; x < 32; ++x) {
+        const bool corner = x == 0 && y == 0;  // a quarter of it is NaN in the whole scene, all of it in the quarter
+        const int all = corner ? 136 : x < 16 ? 140 : 160, part = corner ? 0 : 140;
+        const uint8_t* const row = tiles + y * erdlss::ReportLight::kWidth + x;
+        right = right && std::abs(row[0] - all) <= 1 && std::abs(row[4 * 32] - all) <= 1 && std::abs(row[7 * 32] - part) <= 1;
+      }
+  };
+  for (uint64_t frame = 300; frame < 330; ++frame) {
+    Check(SUCCEEDED(allocator->Reset()) && SUCCEEDED(list->Reset(allocator.Get(), nullptr)), "reset the list");
+    if (frame == 300) {
+      barrier.Transition = {scene.Get(), 0, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE};
+      list->ResourceBarrier(1, &barrier);
+    }
+    Check(light.Record(list.Get(), whole, 2, w, h, frame) && light.Record(list.Get(), quarter, 1, w / 2, h / 2, frame) &&
+              light.Record(list.Get(), buffers, 1, w, h, frame) && !light.failed() && SUCCEEDED(list->Close()),
+          "draw one frame's light, and leave out what is not a texture");
+    queue->ExecuteCommandLists(1, lists);
+    Check(SUCCEEDED(queue->Signal(fence.Get(), frame)) && SUCCEEDED(fence->SetEventOnCompletion(frame, nullptr)),
+          "run one frame's light");
+    light.Collect(frame, take_light);
+    Check(lit.size() == (frame < 306 ? 0 : frame - 305), "take each frame's light once the GPU is done with it");
+  }
+  light.Collect(400, take_light);
+  Check(lit.size() == 30 && lit[0] == 300 && lit[29] == 329 && right, "the light of every frame, in order");
+  ComPtr<ID3D12InfoQueue> messages;
+  if (debug != nullptr && SUCCEEDED(device.As(&messages))) {
+    uint64_t wrong = 0;
+    for (UINT64 i = 0; i < messages->GetNumStoredMessages(); ++i) {
+      SIZE_T size = 0;
+      messages->GetMessage(i, nullptr, &size);
+      std::vector<char> bytes(size);
+      auto* const message = reinterpret_cast<D3D12_MESSAGE*>(bytes.data());
+      if (FAILED(messages->GetMessage(i, message, &size)) || message->Severity > D3D12_MESSAGE_SEVERITY_WARNING) continue;
+      // Buffers always start in the common state; Windows says so about the state they were created with.
+      if (message->ID == D3D12_MESSAGE_ID_CREATERESOURCE_STATE_IGNORED) continue;
+      std::printf("D3D12: %s\n", message->pDescription);
+      ++wrong;
+    }
+    std::printf("D3D12's own checks: %llu complaints\n", static_cast<unsigned long long>(wrong));
+    Check(wrong == 0, "D3D12's own checks must have nothing to say about the pictures");
+  }
   picture.Shutdown();
+  light.Shutdown();
 }
 
 void CheckProblemReport(const fs::path& folder) {
@@ -231,6 +319,15 @@ void CheckProblemReport(const fs::path& folder) {
   Check(picked.find("noise") == std::string::npos && picked.find("6.9.1'\n") != std::string::npos &&
             picked.find("line 3\n... 23 lines left out ...\n") != std::string::npos &&
             picked.find("something broke") != std::string::npos, "keep the log lines that help");
+  fs::create_directories(folder);
+  {
+    const std::u16string game = u"\ufeff<?xml version=\"1.0\" encoding=\"UTF-16\" ?>\r\n<config><ScreenMode>FULLSCREEN</ScreenMode>\r\n"
+                                u"<Resolution-FullScreenWidth>3840</Resolution-FullScreenWidth>\r\n<SSAO>MAX</SSAO>\r\n</config>\r\n";
+    std::ofstream(folder / L"GraphicsConfig.xml", std::ios::binary)
+        .write(reinterpret_cast<const char*>(game.data()), static_cast<std::streamsize>(game.size() * 2));
+  }
+  Check(report::GameSettings(folder / L"GraphicsConfig.xml") == "ScreenMode FULLSCREEN, SSAO MAX" &&
+            report::GameSettings(folder / L"none.xml") == "not found", "read the game's graphics settings");
   Check(report::FileVersion(report::ModulePath(nullptr).parent_path() / L"EldenRingDLSS.addon64") == ERDLSS_VERSION ".0" &&
             report::FileVersion(L"none") == "unknown",
         "read a file version");
@@ -256,11 +353,25 @@ void CheckProblemReport(const fs::path& folder) {
     zone.recorded = zone.submitted = std::vector<uint8_t>(64, 7);
     draws.push_back({"GXEnvMapRegion[Box][DiffSpc][Lerp]", frame, 36, 1, {zone}});
     if (frame < 600 || frame >= 610) draws.push_back({"GXLightAcc_DPointLightShadowed1", frame, 36, 1, {light}});
+    erdlss::LightDraw shadow = {"depth target 8192x4096 #a1b0, part 0,0 4096x4096", frame, 50, frame == 650 ? 190000u : 200000u};
+    shadow.draws = 50;
+    draws.push_back(shadow);
     g_light_watch.Submit(draws, frame);
     std::vector<uint8_t> tiles(erdlss::ReportPicture::kBytes, 100);
     if (frame >= 600 && frame < 610) std::fill(tiles.begin(), tiles.begin() + 1000, uint8_t{85});
     g_light_watch.Picture(frame, tiles.data(), erdlss::ReportPicture::kWidth, erdlss::ReportPicture::kHeight);
-    g_light_watch.EndFrame(frame, 1000.0 + frame / 60.0, {1, 2, 3, 4, 5});
+    // The same darkening in the light of the zones and in the finished light.
+    std::vector<uint8_t> parts(erdlss::ReportLight::kBytes, 100);
+    if (frame >= 600 && frame < 610)
+      for (uint32_t y = 0; y < 8; ++y)
+        for (const uint32_t cell : {4u, 6u}) std::fill_n(parts.begin() + y * 256 + cell * 32, 32, uint8_t{85});
+    g_light_watch.Parts(frame, parts.data(), erdlss::ReportLight::kWidth, erdlss::ReportLight::kHeight, 0xFF);
+    using Facts = erdlss::FrameFacts;
+    Facts facts = {{1, 2, 3}, frame < 700 ? 4.0f : 6.0f, 5, Facts::kDlss | Facts::kFgScene | Facts::kFgUi | Facts::kFgAsked, 2560, 1440};
+    if (frame == 400) facts.state |= Facts::kDlssReset;
+    if (frame >= 500 && frame < 520) facts.state &= ~(Facts::kFgUi | Facts::kFgAsked);
+    if (frame >= 800) facts.width = 1920, facts.height = 1080;
+    g_light_watch.EndFrame(frame, 1000.0 + frame / 60.0, facts);
   }
   SaveReport();
   fs::path zip;
@@ -270,12 +381,15 @@ void CheckProblemReport(const fs::path& folder) {
       for (const auto& file : fs::directory_iterator(folder / L"reports"))
         if (file.path().extension() == L".zip") zip = file.path();
   }
-  Check(!zip.empty(), "the report must be written");
-  Sleep(300);  // its thread still reports the result
+  g_report_thread.Wait();
+  Check(!zip.empty() && !fs::exists(zip.string() + ".part"), "the report must be written");
   auto files = ReadZip(zip);
-  Check(files.size() == 3 && files["lighting.bin"].rfind("LWT4", 0) == 0, "a report holds its three files");
+  Check(files.size() == 3 && files["lighting.bin"].rfind("LWT5", 0) == 0, "a report holds its three files");
   Check(files["report.txt"].find("Add-on: " ERDLSS_VERSION "\n") != std::string::npos &&
             files["report.txt"].find("ProblemReport=1") != std::string::npos &&
+            files["report.txt"].find("ReShade effects: ") != std::string::npos &&
+            files["report.txt"].find("Game settings: ") != std::string::npos &&
+            files["report.txt"].find("0 constants dropped because their memory had gone to another pass") != std::string::npos &&
             files["report.txt"].find("Loaded files: ") != std::string::npos, "the text has versions, settings and loaded files");
   Check(files["log.txt"].find("Loaded from <user folder>\\Mods.") != std::string::npos, "the log has no personal folder");
   for (const auto& [name, body] : files)
@@ -502,6 +616,71 @@ void CheckRayTableAddresses() {
   Check(!ResolveUpload(&actual, &address, 0) && !ResolveUpload(&actual, &address, 65537), "reject invalid table size");
   OnDestroyResource(nullptr, ring);
   Check(!ResolveUpload(&actual, &address, 64), "a destroyed ring is no longer addressable");
+}
+
+// The registers a shader reads, from the containers of every compiler. The bytes end where unreadable memory begins, so a
+// damaged container that made the reader go too far would end this program.
+void CheckShaderRegisters() {
+  auto* const pages = static_cast<uint8_t*>(VirtualAlloc(nullptr, 1 << 17, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+  DWORD old = 0;
+  Check(pages != nullptr && VirtualProtect(pages + (1 << 16), 1 << 16, PAGE_NOACCESS, &old), "make a guarded page");
+  const auto read = [pages](const uint8_t* code, size_t size) {
+    uint8_t* const at = pages + (1 << 16) - size;
+    std::memcpy(at, code, size);
+    return erdlss::DeclaredRegisters(at, size);
+  };
+  constexpr uint32_t kConstants = 1 << 0 | 1 << 3 | 1 << 12;
+  constexpr uint64_t kTextures = 1 << 1 | 1 << 4 | 1 << 9 | uint64_t{7} << 40;
+  struct Case {
+    const uint8_t* code;
+    size_t size;
+    uint32_t constants;
+    uint64_t textures;
+  };
+  const Case cases[] = {{kTestRegisters50, sizeof(kTestRegisters50), kConstants, kTextures},
+                        {kTestRegisters51, sizeof(kTestRegisters51), kConstants, kTextures},
+                        {kTestRegisters60, sizeof(kTestRegisters60), kConstants, kTextures},
+                        {kTestNone50, sizeof(kTestNone50), 0, 0},
+                        {kTestNone60, sizeof(kTestNone60), 0, 0}};
+  for (const Case& c : cases) {
+    const erdlss::ShaderRegisters all = read(c.code, c.size);
+    Check(all.known && all.constants == c.constants && all.textures == c.textures, "read what a shader declares");
+    Check(all.HasConstants(3) == (c.constants != 0) && !all.HasConstants(5) && !all.HasConstants(7) && !all.HasConstants(40),
+          "tell declared constant buffers from others");
+    bool right = true;
+    for (size_t size = 0; size < c.size; ++size) {
+      const erdlss::ShaderRegisters cut = read(c.code, size);
+      right = right && (!cut.known ? cut.constants == 0 && cut.textures == 0
+                                   : cut.constants == c.constants && cut.textures == c.textures);
+    }
+    Check(right, "a cut-off shader gives the right registers or none");
+    std::vector<uint8_t> damaged(c.code, c.code + c.size);
+    for (size_t at = 0; at + 4 <= c.size; at += 4)
+      for (const uint32_t value : {0u, 1u, 0x7FFFFFFFu, 0xFFFFFFFFu, static_cast<uint32_t>(c.size), static_cast<uint32_t>(c.size - at)}) {
+        std::memcpy(&damaged[at], &value, 4);
+        read(damaged.data(), damaged.size());
+        std::memcpy(&damaged[at], c.code + at, 4);
+      }
+  }
+  Check(!read(cases[0].code, 0).known && !erdlss::DeclaredRegisters(nullptr, 100).known, "nothing to read");
+  VirtualFree(pages, 0, MEM_RELEASE);
+}
+
+// A correction that waited for its list's submission is written only over the values it was made for.
+void CheckPendingEdits() {
+  const float share[4] = {2573, 1447, 1.0f / 2573, 1.0f / 1447}, full[4] = {3840, 2160, 1.0f / 3840, 1.0f / 2160};
+  PendingEdit edit;
+  edit.count = 4;
+  std::memcpy(edit.before, share, sizeof(share));
+  std::memcpy(edit.values, full, sizeof(full));
+  float memory[5] = {share[0], share[1], share[2], share[3], 7};
+  Check(ApplyPendingEdit(memory, edit) && std::memcmp(memory, full, sizeof(full)) == 0 && memory[4] == 7, "correct the constants");
+  Check(ApplyPendingEdit(memory, edit) && std::memcmp(memory, full, sizeof(full)) == 0, "corrected by an earlier draw already");
+  float other[4] = {0.25f, 1, 0, 1};
+  Check(!ApplyPendingEdit(other, edit) && other[0] == 0.25f && other[1] == 1 && other[2] == 0 && other[3] == 1,
+        "leave memory alone that went to another pass");
+  float partly[4] = {share[0], share[1], share[2], 1};
+  Check(!ApplyPendingEdit(partly, edit) && partly[0] == share[0] && partly[3] == 1, "one other value is enough");
 }
 
 void CheckResourceDestruction() {
@@ -1200,6 +1379,8 @@ int wmain(int argc, wchar_t** argv) {
     CheckRrTransitions();
     CheckRayBindings();
     CheckRayTableAddresses();
+    CheckShaderRegisters();
+    CheckPendingEdits();
     CheckResourceDestruction();
     CheckScaleTransitions();
     CheckLiveBlur();

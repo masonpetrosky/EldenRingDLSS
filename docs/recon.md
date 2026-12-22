@@ -1053,7 +1053,7 @@ How it fits under ReShade:
   the jitter, and the camera from `cbSceneParam` (`VC_MatrixViewProj` @384, `SC_PrevCameraPos` @448,
   `VC_PrevMatrixViewProj` @464, which carries this frame's jitter; column-major for row vectors, relative to the
   camera's position). At the game's UI composite: the frame without its UI and the UI's alpha.
-- The UI composite (`GXSimple_BlendUI_SDR2SDR_F`, one draw into the swap chain's image) computes
+- The UI composite (`GXSimple_BlendUI_SDR2SDR_F`, in HDR `GXSimple_BlendUI_F`, one draw into the swap chain's image) computes
   `UIScene.a * HDRScene + UIScene.rgb`, with `UIScene` an R8G8B8A8_UNORM layer at the output size whose alpha is how
   much of the scene shows through. At that draw the add-on stores the UI layer, makes DLSS-G's UI alpha (1 -
   `UIScene.a`, `ui_alpha.hlsl`), clears the layer to "no UI" (0, 0, 0, 1), draws the composite into its own target (the
@@ -1224,7 +1224,74 @@ game's TAA) and at 100% (DLAA). Two causes, both after the TAA:
   spells it "Distorsion"). User: "pot break looks good, looked around at other effects too and it seems good".
 
 A scan of the particle pipelines' constant buffers (b0-b3, vertex and pixel, at each pipeline's first draws) for the
-render size and its reciprocal found 128 places in 47 pipelines. Most are the tile lighting's `screenSize` (VS b0 608)
-of every tessellated effect (only the point sprites' and the distortion's were corrected); some also have PS b0
-864/1008, PS b1 16/608, VS b2 96/496/608 or VS b3 544. They are set to the output size now (`psizes on|off`). The
-jar looked the same with or without them.
+render size and its reciprocal found 128 places in 47 pipelines, and 0.4.1 to 0.4.4 set them to the output size. Most were
+not theirs: the shaders do not read those registers (next section). 0.4.5 dropped the scan. The vertex shaders that do read b0
+(point sprites, distortion, radial blur and a few plain textures) still get the two screen sizes at bytes 208 and 608. A tessellated
+effect's vertex shader reads no constants at all; its domain shader has a b0 of its own, which was never corrected. No fault was
+seen from that, and it is the place to look if smoke or sparks are ever lit from the wrong side of the screen.
+
+## A register the shader does not read is not its own (2026-12-21, fixed in 0.4.5)
+
+The game binds one descriptor table with a slot for every register and leaves the slots a shader does not declare as they
+were. `BoundConstantRange` and `BoundResource` find those too: memory and textures of some earlier pass. Until 0.4.4 the
+corrections after the TAA edited them whenever the values looked right. For lists decided at submission, which since 0.4.1 is
+nearly every list after the TAA, the new values were also written later without a second look, and by then the game may have
+given the memory to a pass the GPU has still to run.
+
+- **What a shader reads** comes from its container (`src/shader_registers.hpp`): the `PSV0` part in DXIL, which all of the game's
+  shaders are, or the declarations in DXBC. `passlog` prints it for each draw. `EditBoundConstants` leaves other registers alone.
+- **A waiting edit** is written only over the values it was made for (`ApplyPendingEdit`). A problem report says how many were
+  dropped: 0 of several hundred thousand in normal starts.
+- **A material's b4** is `cbInstanceData`, matrices whose values can look like a screen share. It is never taken for
+  `cbPostProcessCommon` any more.
+
+No visible fault was traced to the blind write. In normal starts none of more than a million stored writes hit memory that had
+changed hands. With the places the scan had found in one start with flickering light, about one per second did, none of them in
+a lighting pass's own constants. That light had another cause (next section).
+
+## The lighting of a frame (2026-12-21)
+
+For reading problem reports, and for light that changes when it should not. All of it runs before the TAA.
+
+- **Order.** The AO (`ScreenSpaceAO2_*`), the sun's cascaded shadow (`GXScreenSpaceCascadedShadow_*`), both in one mask
+  (`GXRend_CompositeShadowMask`, with ray tracing `GXRend_CompositeSeparatedShadowMaskBlendPass1` and `2`), the environment-map
+  zones (`GXEnvMapRegion[Stencil]`, `[Box]`), `GXLightDeferredAO` (their light times the mask), the sun
+  (`GXLightAcc_DDirLightShadowed1`), lamps (`GXLightAcc_*`, or `GXLightOrganize8` and `GXRend_TileBasedLighting`), then
+  `GXLightCmbAlbedo` and `GXLightComposite`.
+- **Textures.** `GXLightDeferredAO`: t0 normals, t1 depth, t3 and t4 G-buffer, t6 and t7 the zones' diffuse and mirrored light,
+  t32 the mask. `GXLightComposite`: t6 and t7 the finished diffuse and mirrored light. The mask's red is the ambient occlusion,
+  green a second, faint one, blue always 1 and alpha the sun's shadow. A problem report has a small picture of each.
+- **Zones.** `[Stencil]` marks a zone's pixels with its rank (0x10 is the finest, 0x17 the coarsest) and `[Box]` lights them, coarse
+  zones first: about 7 marks and 18 boxes a frame, nearly all indexed draws. The variants (`[DiffSpc]`, `[Diff]`, `[DiffSpcPcc]`,
+  with `[Lerp]` or `[LerpDiff]`) differ in what they blend. The game swaps their pipelines (front or back faces, with or without
+  the depth test) as the camera moves.
+  - b3 is `CB_ENVMAP_REGION`, 576 bytes: world matrix at 0, its inverse at 64, size 128, colour scale 144, soft edge 148 and 152,
+    fade rate 320, diffuse scale 324, the blend between two times of day 416 (`g_envMapInterpRatio`). b8 is `cbSceneParam`.
+  - t0 normals, t1 depth, t3 G-buffer, t25 the mirrored cube, t27 to t30 the irradiance volume (four textures of 64 x 64 x 64), t31 to
+    t34 the same for the second time of day. The volume's brightness scales the mirrored light too, so both go wrong together.
+  - A `[LerpDiff]` zone's cube is blended between two times of day in every frame by `GXEnvMapRegion_CopyCubeToCubeLerp`
+    (b0: 128, the blend weight, 5, 0).
+
+### Light that drops out for a few frames (worked around in 0.4.5)
+
+Some seconds after loading, the light of the zone around the camera comes out black with a hard edge, or 1.4 to 3.2 stops too dark,
+strongest near the camera. Each drop lasts 1 to 36 frames and several can follow within a second or two. Seen at the chapel door
+outside the Stranded Graveyard (zone centre (-3, 1.5, 94), half size 129.5 m), 3 to 7 seconds after loading, on an RTX 5070 Ti with
+driver 621.47.
+
+- **The game does it by itself.** 1 of 3 starts without ReShade and the add-on showed it.
+- **It comes in stretches.** At 4K and 50% with ray tracing, RR, FG and the workaround off, it came in 15 of 17 starts within 70
+  minutes and in 1 of 10 in the next 40, with the same save and settings. What starts and ends such a stretch is not known; eight busy
+  processes beside the game did not bring it back. At 67% it came in 2 of about 24 starts.
+- **One draw is wrong although its inputs are right:** the zone's `[Box][DiffSpc][LerpDiff]` draw. In recorded drops its constants,
+  every cell of its eight volumes, the cube, normals, depth, stencil, G-buffer, samplers, pipeline, targets and the order of the
+  draws were as in the good frames. A pipeline finished late, the recording thread, leftover bytes in its constants and reused
+  constant memory were ruled out. That leaves something between the game and the graphics card, such as the driver or a missing
+  cache flush. Which one is not known.
+- **The workaround** (`LightZoneFix=1`, `ZoneDraw` in `src/addon.cpp`) puts each `[Box]` draw inside an occlusion query of its own
+  and never reads the result. 0 of 20 starts with it showed the drop: 9 mixed in among the 17 above and 11 after them. The picture
+  is the same, and no cost could be measured: all zone draws together take 0.10 ms at 4K and 50% with and without it.
+- **A long form, seen once:** 64 switches in 20 seconds, same place and same zone. It never came back, so the workaround has not
+  been tested against it.
+- **In a report** the two pictures of surrounding light drop with the finished picture while the zone's constants stay the same, and
+  `tools/light_watch.py` names the surrounding light at each flip. The first flip after a load is the loading screen going away.

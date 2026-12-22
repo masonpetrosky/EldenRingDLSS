@@ -4,8 +4,8 @@ https://github.com/masonpetrosky/EldenRingDLSS
 Offline only. Start the supplied me3 profile with Steam running. Keep the game offline and
 do not use this add-on with Easy Anti-Cheat or matchmaking.
 
-Upgrading from 0.4.3
---------------------
+Upgrading from 0.4.3 or 0.4.4
+-----------------------------
 Close the game, back up the working folder and replace EldenRingDLSS.addon64. The NVIDIA
 DLLs and ReShade 6.9.1 stay the same. Keep your INI files.
 
@@ -69,9 +69,10 @@ Troubleshooting
   running and only one ReShade loader is present. With the game closed, move just
   EldenRingDLSS.addon64 out of the folder and try again. Save each ReShade.log before relaunch.
 - If DLSS pauses with an NGX error, the game can use its own TAA. F9 retries DLSS.
-- For flashes, flipping light or stutters, tick Home > Add-ons > Elden Ring DLSS > Problem report,
-  press F8 right after you see the problem, and attach the newest zip from the reports folder. It
-  leaves out your Windows user name, and nothing is sent by itself. Untick it afterwards.
+- For flashes, flipping light or stutters, tick Home > Add-ons > Elden Ring DLSS > Problem report
+  and press F8 right after you see the problem. Attach the newest zip from the reports folder to a
+  GitHub issue, or post a link to it on Nexus, which takes no files. It leaves out your Windows
+  user name, and nothing is sent by itself. Untick it afterwards.
 - When reporting a problem by hand, include your GPU, driver, game and mod versions, ReShade version,
   resolution, HDR, scale, preset, ray tracing and Frame Generation settings. Include just the
   relevant [ERDLSS], NGX or Streamline error lines. Remove names, paths and account IDs.
@@ -92,5 +93,6 @@ library, and nvngx_dlss.dll, nvngx_dlssd.dll and nvngx_dlssg.dll are NVIDIA's DL
 RTX SDKs license (licenses\NVIDIA-RTX-SDKs-LICENSE.txt). The sl.*.dll files are NVIDIA Streamline
 (licenses\Streamline-LICENSE.txt), with its Reflex parts under licenses\Reflex-LICENSE.txt. The add-on also contains
 code from ReShade (licenses\ReShade-LICENSE.md) and NVIDIA's NVAPI (licenses\NVAPI-LICENSE.txt), and uses Dear
-ImGui's headers (licenses\ImGui-LICENSE.txt) and miniz (licenses\miniz-LICENSE.txt). Not affiliated with or endorsed by FromSoftware, Bandai Namco or
-NVIDIA. ELDEN RING is a trademark of its owners; NVIDIA and DLSS are trademarks of NVIDIA Corporation.
+ImGui's headers (licenses\ImGui-LICENSE.txt) and miniz (licenses\miniz-LICENSE.txt). Not affiliated with or
+endorsed by FromSoftware, Bandai Namco or NVIDIA. ELDEN RING is a trademark of its owners; NVIDIA and DLSS are
+trademarks of NVIDIA Corporation.

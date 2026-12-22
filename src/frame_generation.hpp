@@ -100,6 +100,15 @@ class FrameGeneration {
                uint32_t width, uint32_t height, D3D12_CPU_DESCRIPTOR_HANDLE* hudless);
   void EndUi(ID3D12GraphicsCommandList* cmd, ID3D12Resource* ui, D3D12_RESOURCE_STATES ui_state);
 
+  // For problem reports, on the presenting thread before BeforePresent: 1 this frame's scene was tagged, 2 its UI images,
+  // 4 generated frames were asked for at the present before.
+  uint32_t FrameState() const {
+    const uint32_t frame = frame_.load();
+    const int applied = applied_mode_.load();
+    return (scene_frame_.load() == frame ? 1u : 0u) | (ui_frame_.load() == frame ? 2u : 0u) |
+           (applied != 0 && applied != -2 ? 4u : 0u);
+  }
+
   // Around the swap chain's Present on the presenting thread, and at every ExecuteCommandLists.
   void BeforePresent();
   void AfterPresent();

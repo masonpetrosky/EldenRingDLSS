@@ -91,15 +91,7 @@ class ReportPicture {
 
   bool failed() const { return failed_; }
 
- private:
-  static constexpr uint32_t kSlots = 12, kLate = 6;
-  static constexpr uint64_t kStride = 2560;  // kBytes, rounded up to 256
-
-  struct Slot {
-    uint64_t frame = 0;
-    bool used = false;
-  };
-
+  // How a colour texture is read; unknown for the others.
   static DXGI_FORMAT ViewFormat(DXGI_FORMAT format) {
     switch (format) {
       case DXGI_FORMAT_R11G11B10_FLOAT:
@@ -112,6 +104,15 @@ class ReportPicture {
       default: return DXGI_FORMAT_UNKNOWN;
     }
   }
+
+ private:
+  static constexpr uint32_t kSlots = 12, kLate = 6;
+  static constexpr uint64_t kStride = 2560;  // kBytes, rounded up to 256
+
+  struct Slot {
+    uint64_t frame = 0;
+    bool used = false;
+  };
 
   static void Transition(ID3D12GraphicsCommandList* list, ID3D12Resource* resource, D3D12_RESOURCE_STATES before,
                          D3D12_RESOURCE_STATES after) {

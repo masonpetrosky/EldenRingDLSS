@@ -1,5 +1,24 @@
 # Changelog
 
+## 0.4.5 (2026-12-21)
+
+- From 0.4.3 or 0.4.4, replace only `EldenRingDLSS.addon64`. The NVIDIA files and ReShade 6.9.1 stay the same. Keep your INI files.
+- Add **problem reports** for faults that come and go, such as flashes, lighting that flips and stutters. Turn on recording
+  in the overlay, press F8 right after you see the problem, and attach the zip to a GitHub issue. It holds versions,
+  settings, the useful log lines, lighting data and, for the last 20 seconds, small brightness pictures of each frame and of
+  its light and shadow. Your Windows user name is taken out and nothing is sent. Off by default. [How it works](docs/support.md#problem-reports).
+- Keep the light around you steady (`LightZoneFix=1`, on by default). Some seconds after loading, the game can draw the light of the
+  area around you black or much too dark for a few frames, also without this add-on. This works around it; the cause is not known.
+  In the hour in which it came most, 15 of 17 test starts showed it without the workaround and none of 9 with it. If light still
+  flips for you, please send a problem report.
+  [What was found](docs/recon.md#light-that-drops-out-for-a-few-frames-worked-around-in-045).
+- After DLSS, correct only the constants a pass really reads, and only while they still hold the values the correction was
+  made for. Since 0.4.1 a correction could be written into memory that the game had meanwhile given to another pass. No visible
+  fault was traced to it.
+- Name HDR output correctly in the log. ReShade's tag can stay at SDR when the game switches to HDR.
+- With Frame Generation on, restore the game's rendering state as soon as Streamline has its inputs. In frames where DLSS
+  does not run, such as while loading or changing the scale, the game's own pass continued without that.
+
 ## 0.4.4 (2026-12-21)
 
 - From 0.4.3, replace only `EldenRingDLSS.addon64`. The NVIDIA files and ReShade 6.9.1 stay the same. Keep your INI files.

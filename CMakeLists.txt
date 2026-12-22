@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.24)
-project(EldenRingDLSS VERSION 0.4.4 LANGUAGES C CXX)
+project(EldenRingDLSS VERSION 0.4.5 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -121,6 +121,8 @@ shader(kSkinMotionClearCs skin_motion.hlsl cs_5_0 Clear)
 shader(kSkinMotionAdvanceCs skin_motion.hlsl cs_5_0 Advance)
 shader(kUiAlphaCs ui_alpha.hlsl cs_5_0 main)
 shader(kReportPictureCs report_picture.hlsl cs_5_0 main)
+shader(kReportLightVs report_light.hlsl vs_5_0 VSMain)
+shader(kReportLightPs report_light.hlsl ps_5_0 PSMain)
 # Ported grass shaders: per material a fused (default), an unfused and a static vertex shader (the latter two for cost
 # measurements), and the alpha-tested pixel shaders.
 foreach(variant FUSED UNFUSED STATIC)
@@ -177,6 +179,12 @@ target_link_libraries(fg_smoke PRIVATE ${DLSS_SDK_DIR}/lib/nvsdk_ngx_s.lib d3d12
 option(ERDLSS_BUILD_TESTS "Build standalone addon regression checks" OFF)
 if(ERDLSS_BUILD_TESTS)
   enable_testing()
+  # Shaders with known registers in each kind of container the game or a compiler writes.
+  shader(kTestRegisters50 ../tests/registers.hlsl ps_5_0 Main)
+  shader(kTestRegisters51 ../tests/registers.hlsl ps_5_1 Main SPACES=1)
+  dxil_shader(kTestRegisters60 ../tests/registers.hlsl ps_6_0 Main SPACES=1)
+  shader(kTestNone50 ../tests/registers.hlsl ps_5_0 None)
+  dxil_shader(kTestNone60 ../tests/registers.hlsl ps_6_0 None)
   add_executable(erdlss_regressions tests/regressions.cpp ${ERDLSS_RUNTIME_SOURCES} ${SHADER_HEADERS})
   target_include_directories(erdlss_regressions PRIVATE src third_party/imgui ${SHADER_DIR})
   target_include_directories(erdlss_regressions SYSTEM PRIVATE ${DLSS_SDK_DIR}/include ${NVAPI_DIR}

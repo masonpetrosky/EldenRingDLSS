@@ -1,6 +1,6 @@
 # Elden Ring DLSS
 
-**Updating to 0.4.4?** From 0.4.3, replace only `EldenRingDLSS.addon64` and keep your INI files.
+**Updating to 0.4.5?** From 0.4.3 or 0.4.4, replace only `EldenRingDLSS.addon64` and keep your INI files.
 From 0.4.1 or 0.4.2, replace `EldenRingDLSS.addon64`, `nvngx_dlss.dll` and `nvngx_dlssd.dll` together.
 Use [ReShade 6.9.1 with full add-on support](https://reshade.me/). On 6.8 or 6.9.0, also replace
 `ReShade64.asi` with the full add-on build of 6.9.1.
@@ -73,6 +73,9 @@ bushes and 0.3-0.4 ms for characters at 4K and 50% (`-Round mvcost`), and about 
   traces the water's screen-space reflections at half the render size, so at 50% they had a quarter of the native
   detail and sparkled. The add-on runs the reflection chain in larger textures of its own, so the water reflects at
   the size the game uses at 100%: about 0.2 ms and 170 MB of video memory at 4K and 50%.
+- **Steadier surrounding light** (`LightZoneFix=1`): some seconds after loading, the light of the area around you can come
+  out black or too dark for a few frames. The game does this without the add-on too; the add-on draws that light in a way
+  that did not show it ([details](docs/recon.md#light-that-drops-out-for-a-few-frames-worked-around-in-045)).
 - **Motion vectors for wind-animated vegetation** (grass, bushes, SpeedTree trees), which the game does not write and
   DLSS therefore smears: a port of the game's grass wind shader and a stream-output replay of the tree shaders. The
   trees cost about 0.5 ms more in a forest at 4K and 50% (`WindTrees=0` or the overlay leaves them out).
@@ -208,12 +211,13 @@ documents each key.
 | `WindTreeDistance` | 0 | Limit tree wind motion in metres from the camera. Set 0 for unlimited or try 50 for distant shimmer. The last quarter fades to camera motion alone. |
 | `NpcMotion` | 0 | Motion vectors for enemies, NPCs and animals. |
 | `ObjectBlur` | 0 | With the game's Motion Blur on, blur only moving objects, not camera turns. |
+| `LightZoneFix` | 1 | Work around the game's light that drops out for a few frames after loading (0 leaves those draws to the game). Since 0.4.5. |
 | `Reflex` | 0 | NVIDIA Reflex low-latency mode (experimental). |
 | `FrameGeneration` | 0 | DLSS Frame Generation (experimental): 0 off, 2 to 6 frames shown per rendered frame (3 and up on RTX 50), -1 dynamic. Switching it on from 0 takes a restart. |
 | `AllowProtonFG` | 0 | Wine/Proton testing only. First confirm DLSS works without frame generation. To try 2x, set this to 1 and `FrameGeneration=2`, then restart. Restore both to 0 if startup fails. GPU, driver and signature checks still apply. Untested on Linux. |
 | `RayReconstruction` | 0 | DLSS Ray Reconstruction while the game's ray tracing is on (overlay checkbox). |
 | `RtShadowRayGen` | 4 | Under Ray Reconstruction: 4 = the add-on's own AO and sun shadow rays (temporal blue noise), 3 = the same with blue noise that does not spread over frames, 0 = the game's rays (1 and 2 are development options). |
-| `ProblemReport` | 0 | 1 = keep the last 20 seconds so `ReportKey` (119 = F8) can save a zip for a bug report ([what is in it](docs/support.md#problem-reports)). Costs a little performance. After 0.4.4. |
+| `ProblemReport` | 0 | 1 = keep the last 20 seconds so `ReportKey` (119 = F8) can save a zip for a bug report ([what is in it](docs/support.md#problem-reports)). Costs a little performance. Since 0.4.5. |
 | `ToggleKey` | 120 | Virtual key code for the DLSS toggle (120 = F9; ignored while Alt, Ctrl or Shift is held). |
 
 `VegetationMask`, `WindPrepass`, `WindCapacity`, `FlipJitterX/Y`, `FlipMotion` and `UseDepthCopy` are development
@@ -253,7 +257,8 @@ hooks, remote control), `src/dlss.*` (NGX wrapper, SR and RR), `src/render_scale
   logs into the frame-rate columns above, and `tools/compare_crops.py` makes labeled 1:1 crop sheets like the
   comparison images.
 - `tools/light_watch.py <report.zip>`: reads a player's problem report: stutters, lights that come and go, and flashes or
-  flips in the brightness pictures with the passes that changed at that moment.
+  flips in the brightness pictures, with the passes and the part of the light (shadows, surrounding light, all light)
+  that changed at that moment.
 - `tools/mem.py`: read, search and write the running game's memory from outside.
 - `tools/rdc_*.py`: RenderDoc 1.46 scripts (run with `qrenderdoc.exe --python`) to list passes, constants, bindings,
   ray tracing calls and readers of a resource in a capture.
