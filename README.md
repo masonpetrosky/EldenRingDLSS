@@ -128,7 +128,7 @@ changes three things:
 - **The add-on's own rays** under Ray Reconstruction: one AO ray and one sun shadow ray per pixel at the render size
   with temporal blue noise. On Maximum the game traces 4 AO rays per pixel at half size and 2 shadow rays per pixel; the same
   number of AO rays spread over every pixel gives per-pixel contact shadows, and one shadow ray saved 1.4 ms with no
-  visible difference.
+  visible difference. Beyond about 100 m the game's screen-space ambient occlusion takes over, as in the game itself.
 
 Ray Reconstruction itself takes about 4.0 ms at a 50% render scale, 6.3 ms at 67% and 12.4 ms at 100% (DLAA) at 4K
 on an RTX 5070 Ti, partly paid back by the denoisers and rays it replaces, so pair it with upscaling.
@@ -165,6 +165,7 @@ build/erdlss_regressions.exe --npc     # NPC previous poses on the GPU: 16 chara
 build/erdlss_regressions.exe --trees   # tree wind patches for 24 trees regrouped every frame
 build/erdlss_regressions.exe --water   # native water reflections with the D3D12 debug layer
 build/erdlss_regressions.exe --fades   # the moving fade pattern: found, written, put back
+build/erdlss_regressions.exe --ao      # AO under Ray Reconstruction: ours nearby, the game's where our rays end
 ```
 
 After a game update, this checks the version-specific lookups (see Limitations) against the game's executable
@@ -271,6 +272,9 @@ hooks, remote control), `src/dlss.*` (NGX wrapper, SR and RR), `src/render_scale
   flips in the brightness pictures, with the passes and the part of the light (shadows, surrounding light, all light)
   that changed at that moment.
 - `tools/mem.py`: read, search and write the running game's memory from outside.
+- `tools/game_shaders.py`: reads and disassembles the game's own shaders straight from its archives, with their constants by name.
+  No game start and no capture needed: `get gxposteffect ScreenSpaceAO2`. `tools/game_params.py` does the same for the
+  graphics parameters of an area, such as how far the rays reach: `mapbase raytracing`.
 - `tools/rdc_*.py`: RenderDoc 1.46 scripts (run with `qrenderdoc.exe --python`) to list passes, constants, bindings,
   ray tracing calls and readers of a resource in a capture.
 - `tools/ghidra/`: headless Ghidra queries (decompile, cross references) against an analyzed `eldenring.exe`.

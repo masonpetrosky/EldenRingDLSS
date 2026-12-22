@@ -16,6 +16,8 @@ docs below. This repository is public, so per-machine notes, player reports and 
   the first frame, and the game takes 8 GB less memory while upscaling. 0.4.5 added problem reports (F8 saves a zip) and works around
   light that drops out after loading (`LightZoneFix`). What the zip passed in the game, and what was not covered:
   `docs/handoff.md`, first section.
+- On `main` since 0.4.6: under RR with our rays, nothing past their reach (110 m on the maps) had any AO since 0.2.0. The game's
+  screen-space AO now takes over there (`docs/raytracing.md`, "Far from the camera").
 
 ## Where to look
 
@@ -26,9 +28,11 @@ Search the long documents by heading and read only the section you need.
 | Latest release checks and what to retest | `docs/handoff.md`, down to "Historical notes" (the rest is October 2026) |
 | Player symptoms, first checks, reporting | `docs/support.md` |
 | Reading a player's report zip | `python tools/light_watch.py <report.zip>`; `docs/handoff.md`, "Problem reports" |
-| TAA inputs, upscaling, wind and character motion, water, FG, particles, fading, jitter | `docs/recon.md` (107 KB) |
-| Ray tracing, RR, our ray generation shaders, GPU profile | `docs/raytracing.md` (40 KB) |
+| TAA inputs, upscaling, wind and character motion, water, FG, particles, fading, jitter | `docs/recon.md` (112 KB) |
+| Ray tracing, RR, our ray generation shaders, GPU profile | `docs/raytracing.md` (45 KB) |
 | Settings, limits, building, installing | `README.md` |
+| What a pass of the game computes, and what its constants are | `python tools/game_shaders.py get <bundle> <part of a shader's name>`: disassembled, no game start (header lists the bundles) |
+| The game's lighting, fog, AO and ray tracing parameters of an area or cutscene | `python tools/game_params.py mapbase raytracing` |
 | SR and RR model timings, comparing jitter positions with the real models | `tools/dlss_bench/README.md` |
 | Recording one-frame flashes, and what the recorder misses | `tools/flash_watch/README.md` |
 
@@ -40,7 +44,7 @@ tracing; `water_ssr`, `object_blur`, `reflex`, `frame_generation` are what they 
 
 ```
 pwsh build.ps1 -Tests                                          # add-on plus the offline regression checks
-build/erdlss_regressions.exe --gpu third_party/dlss/bin/rel    # NGX; also --npc, --trees, --water, --fades, --report <folder>
+build/erdlss_regressions.exe --gpu third_party/dlss/bin/rel    # NGX; also --npc, --trees, --water, --fades, --ao, --report <folder>
 build/erdlss_regressions.exe --exe "<path to eldenring.exe>"   # version-specific lookups; first step after a game update
 pwsh tools/deploy.ps1 -Target dev                              # game closed; profile eldenring-dlss-dev
 pwsh tools/remote.ps1 "<command>"                              # drive the running dev build
@@ -61,6 +65,8 @@ pwsh tools/package.ps1                                         # release zip in 
 - ReShade's tag can call an HDR image SDR: the game switches to HDR after the title screen, past the swap chain. Since 0.4.5 the
   log, reports and capture tags go by the game's last pass; older ones do not, so decode a flat grey shot as PQ. A RenderDoc
   session leaves HDR off in the game's settings.
+- Before replacing a pass of the game, read the whole pass (`tools/game_shaders.py`). Our AO upscale left out its change by distance.
+  It showed only far away and only with RR on, and a player found it after ten weeks.
 - A bound register the shader does not declare still holds some earlier pass's memory. Check `src/shader_registers.hpp` before editing
   or reading constants by slot.
 - Reading memory the game has only reserved makes it real: one full scan of its heaps added 8 GB to the game. Scan pages that are in

@@ -1171,6 +1171,178 @@ void CheckWaterSsr() {
 
 // The fade pattern on the GPU: read and checked before it is touched, new for every frame, all 64 levels in each frame and in
 // each texel over 64 frames, the game's own again when it should not move, and any other texture left alone.
+// The ambient occlusion under Ray Reconstruction (ao_upscale.hlsl): ours, traced at the render size, near the camera and the game's
+// farther away, against the same arithmetic on the CPU. The columns stand at 10, 40, 55, 70 and 400 m and in the sky.
+void CheckFarAo() {
+  constexpr uint32_t kWidth = 96, kHeight = 32, kHalfWidth = kWidth / 2, kHalfHeight = kHeight / 2, kColumn = 16;
+  constexpr float kNear = 0.1f, kFar = 1000.0f, kTanX = 1.2f, kTanY = 0.7f, kStart = 45.0f, kRange = 20.0f;
+  constexpr float kMeters[] = {10.0f, 40.0f, 55.0f, 70.0f, 400.0f, 0.0f};  // 0: the sky
+  const auto depth_at = [&](uint32_t x) { return kMeters[x / kColumn] == 0.0f ? 0.0f : kNear / kMeters[x / kColumn]; };
+  GpuTest gpu;
+  ID3D12Device* const device = gpu.device.Get();
+  ID3D12GraphicsCommandList* const list = gpu.Begin();
+  erdlss::AoUpscale upscale;
+  Check(upscale.Init(device), upscale.status().c_str());
+
+  constexpr D3D12_RESOURCE_STATES kRead = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+  D3D12_HEAP_PROPERTIES heap = {};
+  heap.Type = D3D12_HEAP_TYPE_DEFAULT;
+  D3D12_RESOURCE_DESC desc = {};
+  desc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+  desc.Width = kWidth;
+  desc.Height = kHeight;
+  desc.DepthOrArraySize = 1;
+  desc.MipLevels = 1;
+  desc.Format = DXGI_FORMAT_R32G8X24_TYPELESS;
+  desc.SampleDesc.Count = 1;
+  desc.Flags = D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL;
+  D3D12_CLEAR_VALUE clear = {};
+  clear.Format = DXGI_FORMAT_D32_FLOAT_S8X24_UINT;
+  Microsoft::WRL::ComPtr<ID3D12Resource> depth;
+  Check(SUCCEEDED(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_DEPTH_WRITE,
+                                                  &clear, IID_PPV_ARGS(&depth))), "create the depth");
+  Microsoft::WRL::ComPtr<ID3D12DescriptorHeap> dsv_heap, rtv_heap;
+  const D3D12_DESCRIPTOR_HEAP_DESC dsv_desc = {D3D12_DESCRIPTOR_HEAP_TYPE_DSV, 1, D3D12_DESCRIPTOR_HEAP_FLAG_NONE, 0};
+  const D3D12_DESCRIPTOR_HEAP_DESC rtv_desc = {D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 1, D3D12_DESCRIPTOR_HEAP_FLAG_NONE, 0};
+  Check(SUCCEEDED(device->CreateDescriptorHeap(&dsv_desc, IID_PPV_ARGS(&dsv_heap))) &&
+            SUCCEEDED(device->CreateDescriptorHeap(&rtv_desc, IID_PPV_ARGS(&rtv_heap))), "create the view heaps");
+  D3D12_DEPTH_STENCIL_VIEW_DESC dv = {};
+  dv.Format = DXGI_FORMAT_D32_FLOAT_S8X24_UINT;
+  dv.ViewDimension = D3D12_DSV_DIMENSION_TEXTURE2D;
+  const D3D12_CPU_DESCRIPTOR_HANDLE dsv = dsv_heap->GetCPUDescriptorHandleForHeapStart();
+  device->CreateDepthStencilView(depth.Get(), &dv, dsv);
+  for (LONG c = 0; c < static_cast<LONG>(std::size(kMeters)); ++c) {
+    const D3D12_RECT column = {c * LONG{kColumn}, 0, (c + 1) * LONG{kColumn}, LONG{kHeight}};
+    list->ClearDepthStencilView(dsv, D3D12_CLEAR_FLAG_DEPTH, depth_at(c * kColumn), 0, 1, &column);
+  }
+  D3D12_RESOURCE_BARRIER barrier = erdlss::Transition(depth.Get(), D3D12_RESOURCE_STATE_DEPTH_WRITE, kRead);
+  list->ResourceBarrier(1, &barrier);
+
+  // The half-size AO (x, with the packed linear depth in yzw) and the traced AO (w), both with a different value per texel.
+  const auto pack = [&](float meters) {  // as ScreenSpaceAO2_WithNormal writes it
+    const float v = meters == 0.0f ? 1.0f : meters / kFar, a = v * 255.0f, b = v * 65025.0f;
+    const float mid = a - std::floor(a), low = b - std::floor(b);
+    const auto byte = [](float share) { return static_cast<uint8_t>(std::lround(share * 255.0f)); };
+    return std::array<uint8_t, 3>{byte(low), byte(mid - low / 255.0f), byte(v - mid / 255.0f)};
+  };
+  std::vector<uint8_t> half(kHalfWidth * kHalfHeight * 4), full(kWidth * kHeight * 4);
+  for (uint32_t y = 0; y < kHalfHeight; ++y)
+    for (uint32_t x = 0; x < kHalfWidth; ++x) {
+      uint8_t* const t = &half[(y * kHalfWidth + x) * 4];
+      const auto packed = pack(kMeters[x * 2 / kColumn]);
+      t[0] = static_cast<uint8_t>(60 + (x * 37 + y * 91) % 120);
+      t[1] = packed[0], t[2] = packed[1], t[3] = packed[2];
+    }
+  for (uint32_t i = 0; i < kWidth * kHeight; ++i) full[i * 4 + 3] = static_cast<uint8_t>(200 + (i * 13) % 56);
+  std::vector<Microsoft::WRL::ComPtr<ID3D12Resource>> uploads;
+  const auto upload = [&](const std::vector<uint8_t>& texels, uint32_t width, uint32_t height) {
+    desc.Width = width;
+    desc.Height = height;
+    desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    desc.Flags = D3D12_RESOURCE_FLAG_NONE;
+    Microsoft::WRL::ComPtr<ID3D12Resource> texture;
+    Check(SUCCEEDED(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COPY_DEST, nullptr,
+                                                    IID_PPV_ARGS(&texture))), "create an AO texture");
+    D3D12_PLACED_SUBRESOURCE_FOOTPRINT footprint = {};
+    UINT64 bytes = 0;
+    device->GetCopyableFootprints(&desc, 0, 1, 0, &footprint, nullptr, nullptr, &bytes);
+    Microsoft::WRL::ComPtr<ID3D12Resource> buffer;
+    buffer.Attach(erdlss::CreateBuffer(device, bytes, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ));
+    uint8_t* mapped = nullptr;
+    Check(buffer != nullptr && SUCCEEDED(buffer->Map(0, nullptr, reinterpret_cast<void**>(&mapped))), "map an upload buffer");
+    for (uint32_t y = 0; y < height; ++y)
+      std::memcpy(mapped + size_t{y} * footprint.Footprint.RowPitch, &texels[size_t{y} * width * 4], size_t{width} * 4);
+    buffer->Unmap(0, nullptr);
+    D3D12_TEXTURE_COPY_LOCATION dst = {texture.Get(), D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX};
+    D3D12_TEXTURE_COPY_LOCATION src = {buffer.Get(), D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT};
+    src.PlacedFootprint = footprint;
+    list->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
+    const D3D12_RESOURCE_BARRIER to_read = erdlss::Transition(texture.Get(), D3D12_RESOURCE_STATE_COPY_DEST, kRead);
+    list->ResourceBarrier(1, &to_read);
+    uploads.push_back(buffer);
+    return texture;
+  };
+  const auto half_texture = upload(half, kHalfWidth, kHalfHeight);
+  const auto full_texture = upload(full, kWidth, kHeight);
+
+  erdlss::AoUpscaleInputs in;
+  in.depth = depth.Get();
+  in.src = half_texture.Get();
+  in.full = full_texture.Get();
+  in.full_format = DXGI_FORMAT_R8G8B8A8_UNORM;
+  in.viewport = {0.0f, 0.0f, float{kWidth}, float{kHeight}, 0.0f, 1.0f};
+  in.depth_param[1] = kNear / kFar;  // linear depth / kFar = -y / (x - depth)
+  in.screen[0] = float{kHalfWidth}, in.screen[1] = float{kHalfHeight};
+  in.screen[2] = 1.0f / in.screen[0], in.screen[3] = 1.0f / in.screen[1];
+  in.blend[0] = kStart, in.blend[1] = kRange;
+  in.inv_proj[0] = kTanX, in.inv_proj[5] = kTanY, in.inv_proj[11] = 1.0f, in.inv_proj[14] = 1.0f / kNear;
+
+  // Drawn twice: with the change by distance, then without it, which keeps the traced AO everywhere.
+  Microsoft::WRL::ComPtr<ID3D12Resource> targets[2], reads[2];
+  D3D12_PLACED_SUBRESOURCE_FOOTPRINT footprint = {};
+  for (int pass = 0; pass < 2; ++pass) {
+    targets[pass].Attach(erdlss::CreateRenderTarget(device, kWidth, kHeight, DXGI_FORMAT_R8_UNORM));
+    Check(targets[pass] != nullptr, "create the AO target");
+    in.target = rtv_heap->GetCPUDescriptorHandleForHeapStart();
+    device->CreateRenderTargetView(targets[pass].Get(), nullptr, in.target);
+    if (pass == 1) in.blend[0] = in.blend[1] = 0.0f;
+    Check(upscale.Run(list, in), "draw the AO");
+    const D3D12_RESOURCE_DESC td = targets[pass]->GetDesc();
+    UINT64 bytes = 0;
+    device->GetCopyableFootprints(&td, 0, 1, 0, &footprint, nullptr, nullptr, &bytes);
+    reads[pass].Attach(erdlss::CreateBuffer(device, bytes, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST));
+    barrier = erdlss::Transition(targets[pass].Get(), D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_SOURCE);
+    list->ResourceBarrier(1, &barrier);
+    D3D12_TEXTURE_COPY_LOCATION dst = {reads[pass].Get(), D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT};
+    dst.PlacedFootprint = footprint;
+    D3D12_TEXTURE_COPY_LOCATION src = {targets[pass].Get(), D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX};
+    src.SubresourceIndex = 0;
+    list->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
+  }
+  gpu.Finish("draw the AO");
+
+  const uint8_t* drawn[2] = {};
+  for (int pass = 0; pass < 2; ++pass)
+    Check(SUCCEEDED(reads[pass]->Map(0, nullptr, reinterpret_cast<void**>(const_cast<uint8_t**>(&drawn[pass])))), "map the AO");
+  int mixed = 0, screen_space = 0;
+  for (uint32_t y = 0; y < kHeight; ++y)
+    for (uint32_t x = 0; x < kWidth; ++x) {
+      const float u = (x + 0.5f) / kWidth, v = (y + 0.5f) / kHeight, d = depth_at(x);
+      const float traced = full[(y * kWidth + x) * 4 + 3] / 255.0f;
+      const float meters = kMeters[x / kColumn];
+      const float away = meters == 0.0f ? 1e30f : meters * std::hypot(1.0f, (u * 2 - 1) * kTanX, (1 - v * 2) * kTanY);
+      const float share = std::clamp((away - kStart) / kRange, 0.0f, 1.0f);
+      const float fx = u * kHalfWidth - std::floor(u * kHalfWidth), fy = v * kHalfHeight - std::floor(v * kHalfHeight);
+      float sum = 0.0f, total = 0.0f;
+      for (int tap = 0; tap < 4; ++tap) {
+        const int right = tap & 1, down = tap >> 1;
+        const int tx = std::clamp(static_cast<int>(std::floor(u * kHalfWidth - 0.5f)) + right, 0, int{kHalfWidth} - 1);
+        const int ty = std::clamp(static_cast<int>(std::floor(v * kHalfHeight - 0.5f)) + down, 0, int{kHalfHeight} - 1);
+        const uint8_t* const t = &half[(ty * kHalfWidth + tx) * 4];
+        const float linear = t[1] / 255.0f * 1.53787e-05f + t[2] / 255.0f * 0.00392157f + t[3] / 255.0f;
+        const float gx = right ? fx : 1.0f - fx, gy = down ? fy : 1.0f - fy;
+        const float weight = 1.0f / std::hypot(gx, gy) / (std::fabs(linear * (d / in.depth_param[1]) - 1.0f) + 0.01f);
+        sum += weight * t[0] / 255.0f;
+        total += weight;
+      }
+      const float want = traced + (sum / total - traced) * share;
+      const size_t at = size_t{y} * footprint.Footprint.RowPitch + x;
+      if (std::fabs(drawn[0][at] / 255.0f - want) > 1.6f / 255.0f) {
+        char text[160];
+        std::snprintf(text, sizeof(text), "AO at %u, %u (%.0f m): drew %.3f instead of %.3f", x, y, meters, drawn[0][at] / 255.0f,
+                      want);
+        throw std::runtime_error(text);
+      }
+      if (std::fabs(drawn[1][at] / 255.0f - traced) > 0.6f / 255.0f) throw std::runtime_error("without a blend the AO is the traced one");
+      mixed += share > 0.0f && share < 1.0f;
+      screen_space += share == 1.0f;
+    }
+  Check(mixed > 100 && screen_space > 1000, "the columns must cover the change and what lies past it");
+  for (auto& buffer : reads) buffer->Unmap(0, nullptr);
+  gpu.CheckDebugLayer();
+  std::printf("AO checked: %d pixels past the reach of the rays, %d in the change\n", screen_space, mixed);
+}
+
 void CheckFadePattern() {
   using erdlss::FadePattern;
   using Pattern = FadePattern::Pattern;
@@ -1631,13 +1803,14 @@ int wmain(int argc, wchar_t** argv) {
     else if (argc == 3 && std::wstring_view(argv[1]) == L"--light") CheckLightWatch(fs::absolute(argv[2]));
     else if (argc == 3 && std::wstring_view(argv[1]) == L"--report") CheckProblemReport(fs::absolute(argv[2]));
     else if (argc == 2 && std::wstring_view(argv[1]) == L"--water") CheckWaterSsr();
+    else if (argc == 2 && std::wstring_view(argv[1]) == L"--ao") CheckFarAo();
     else if (argc == 2 && std::wstring_view(argv[1]) == L"--fades") CheckFadePattern();
     else if (argc == 2 && std::wstring_view(argv[1]) == L"--npc") CheckSkinMotion();
     else if (argc == 2 && std::wstring_view(argv[1]) == L"--trees") CheckTreeWind();
     else if (argc == 3 && std::wstring_view(argv[1]) == L"--exe") CheckGameExe(fs::absolute(argv[2]).wstring());
     else if (argc != 1)
       throw std::runtime_error(
-          "usage: erdlss_regressions [--gpu <SDK DLL directory> | --light <file> | --report <folder> | --water | --fades | --npc | --trees | --exe <eldenring.exe>]");
+          "usage: erdlss_regressions [--gpu <SDK DLL directory> | --light <file> | --report <folder> | --water | --ao | --fades | --npc | --trees | --exe <eldenring.exe>]");
     std::printf("PASS: %d regression checks\n", checks);
     return 0;
   } catch (const std::exception& error) {

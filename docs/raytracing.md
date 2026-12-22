@@ -406,7 +406,8 @@ shaders share local root signature 6723 (`l_rayGenCB` b16, normal t67, depth t68
   the same number of rays), the game's half-size AO dispatch is skipped (its record holds `GXRayGen_ao`'s
   identifier), the render-size region of the shadow output (the dispatch's u0, found through the compute root
   signature's tables: 3840x2160 R8G8B8A8_UNORM) is copied right after our dispatch, and the AO upscale pass draws
-  the copy's 4th channel into the game's AO target (`ao_upscale.hlsl` PSFull) instead of upscaling. Without RR,
+  the copy's 4th channel into the game's AO target (`ao_upscale.hlsl` PSFull) instead of upscaling (since 0.4.7 only where the
+  rays reach, see "Far from the camera" below). Without RR,
   mode 2 acts as mode 1 (the game's AO path needs its own denoiser input).
 - Cost: slightly less than the game's AO path: 15.74 vs 16.00 ms and 12.97 vs 13.17 ms GPU at two spots (4K, 50%,
   M, RR, ray tracing Maximum). Counters per frame: skipped = copied = drawn, no failures.
@@ -445,6 +446,41 @@ shaders share local root signature 6723 (`l_rayGenCB` b16, normal t67, depth t68
 4. ReSTIR-style reuse matters once there are many lights to choose from (the local lights, e.g. torches, or GI);
    for the sun and AO, RR's own temporal accumulation does the reuse. The pipeline already has radiance miss and
    closest-hit shaders (`GXMiss_radiance`, `GXClosestHit_radiance`, `GXRayGen`), useful for reflections or GI.
+
+### Far from the camera, where the rays end (2026-12-22, fixed in 0.4.7)
+
+A player wrote that RR makes near and middle distance look great but seems to weaken the shadows far away. That was right, and it was
+ours: from 0.2.0 to 0.4.6, nothing past the reach of the AO rays had any AO under RR.
+
+How the game goes from its rays to its raster methods, read from its own shaders (`tools/game_shaders.py`, no capture needed):
+- **AO.** `ScreenSpaceAO2_WithNormal` (half size; also `ScreenSpaceAO2` and the `ReProj` variants) reads the traced AO
+  (`g_ExternalAOTex`, t4) and mixes in its screen-space AO by distance. With `dist` the length of the view position and
+  `g_vExternalBlendParam` = (start, range) (cbSSAOParam2, b2, byte 288): only the traced AO up to `start`, then
+  `lerp(traced, screen, saturate((dist - start) / range))`, and past `start + range` only the screen-space AO. `..._SeparatedReProj`
+  and `..._BilateralUpScale` follow. On every map the change goes from 100 to 110 m, in cutscenes it starts anywhere from 10 to
+  800 m (`python tools/game_params.py mapbase raytracing`; remote `rtfarao` prints the running values). With SSAO off in the menu,
+  `CopyExternalAOTexture` takes that pass's place, and the rays are all there is.
+- **Sun shadows.** `GXRend_CompositeSeparatedShadowMaskBlendPass1` writes the share of the shadow maps, saturate((dist - start) / range)
+  (`g_SeparateShadowMaskBlendParam`, cbCompositeShadowMask, b5, byte 48), and `...BlendPass2` adds the rest from the rays. The distances
+  are the same. We replace neither pass, so the far shadows are the game's in every mode.
+- **The denoisers** (`GXRtPost_*`) have no step by distance.
+
+Our AO replaces the last of these passes, the upscale, and wrote only the traced value, which is 1 past `aoMaxDist`. Now the game's
+half-size chain supplies the far part. `SplitAo` reads the two distances and the matrix at the first pass and sets the range there to
+almost 0, so the chain holds the screen-space AO alone from `start` on. `PSFull` makes the change per pixel at the render size, with
+the game's own upscale weights. The chain keeps its history, since nothing raw is left in it.
+
+Measured in the view over the valley from the chapel stairs (4K, ray tracing Maximum, day; `rtfarao on|off` switches it):
+
+| | AO in the upper half of the picture, points off the game's own | From dark to bright in the distance |
+| --- | --- | --- |
+| The game's TAA and denoisers | 0 | 1.84 stops |
+| RR with the game's rays | 1.5 too little | 1.83 |
+| RR with our rays, 0.4.6 | 4.9 too little | 1.61 (at 50%: 1.57) |
+| RR with our rays, 0.4.7 | 0.2 too little | 1.86 (at 50%: 1.82) |
+
+The distance does not flicker more than before: at 50%, the 3 to 15 Hz part of a crop is 0.26 and 0.27 of 255 with the change and 0.27
+and 0.28 without. Our pass takes 0.06 ms at native 4K instead of 0.04.
 
 ## GPU profile: where the frame goes (2026-10-12)
 

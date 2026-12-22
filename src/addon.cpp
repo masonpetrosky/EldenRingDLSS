@@ -87,6 +87,7 @@ enum class Pass : uint8_t {
   kLightAmbient,  // GXLightDeferredAO: the light of the environment-map zones and the mask of shadows and AO put together
   kLightDir,      // the sun light pass, which reads the complete G-buffer (Ray Reconstruction's guides)
   kLightSum,      // GXLightComposite: the finished light, diffuse and specular
+  kAoScreen,      // the AO chain's first pass (half size): the screen-space AO, near the camera the ray traced one instead
   kAoReproj,      // the AO chain's temporal pass (half size)
   kAoUpscale,     // the AO chain's bilateral upscale to full size
   kCameraMotion,  // MotionBlurWriteCMBVelocity: the camera's motion from depth, under the velocity draws
@@ -143,6 +144,13 @@ bool ApplyPendingEdit(void* memory, const PendingEdit& edit) {
   return true;
 }
 
+// How the game changes from the ray traced AO to its screen-space AO with the distance (SplitAo).
+struct AoBlend {
+  bool known = false;
+  float start = 0.0f, range = 0.0f;  // meters from the camera
+  float inv_proj[16] = {};
+};
+
 struct __declspec(uuid("2b0f6a0e-6a47-4c2b-9d2a-5b3c6a1f9e11")) CmdData {
   pipeline current = {0};
   erdlss::rt_pipeline::Bindings rays;
@@ -167,6 +175,7 @@ struct __declspec(uuid("2b0f6a0e-6a47-4c2b-9d2a-5b3c6a1f9e11")) CmdData {
   bool wind_coverage = false;
   bool has_taa = false;  // the TAA was recorded here
   erdlss::JitterCheck::Frame jitter;  // and the camera offset DLSS was told for it
+  AoBlend ao_blend;      // the AO chain's first pass was recorded here
   bool rr_dump = false;  // copy the back buffer at the first present after this RR output is submitted
   uint64_t guide_extent = 0, rr_extent = 0;  // scene size written / consumed by this list
   uint64_t first_target = 0;  // the texture the first draw drew into (part of the signature)
@@ -927,6 +936,7 @@ Pass Classify(uint32_t count, const pipeline_subobject* subobjects) {
   if (Contains(ps, "GXLightComposite")) return Pass::kLightSum;
   if (Contains(ps, "ScreenSpaceAO2_SeparatedReProj")) return Pass::kAoReproj;
   if (Contains(ps, "ScreenSpaceAO2_BilateralUpScale")) return Pass::kAoUpscale;
+  if (Contains(ps, "ScreenSpaceAO2")) return Pass::kAoScreen;  // alone, _WithNormal, _ReProj or _WithNormalReProj
   if (Contains(ps, "MotionBlurWriteCMBVelocity")) return Pass::kCameraMotion;
   if (Contains(ps, "MotionBlur_WriteVelocityAndDepthPack_DownScale")) return Pass::kMotionBlur;
   if (Contains(ps, "DepthScale2x2OutputDepth")) return Pass::kDepthHalf;
@@ -5286,7 +5296,38 @@ int RawMode();  // with the ray tracing switches further down
 
 std::atomic<uint64_t> g_ao_upscales{0};
 
-bool StochasticAoUpscale(command_list* cmd_list, CmdData& data) {
+// The rays only reach the surroundings of the camera. Past them the game uses its screen-space AO: the half-size pass
+// (ScreenSpaceAO2_WithNormal and its variants) mixes the two by distance (cbSSAOParam2 at b2: g_mInvProj at byte 0;
+// g_vExternalBlendParam at 288: where the change starts, and over how many meters). Our AO replaces the upscale of that, so it has to
+// make the same change, at the render size (ao_upscale.hlsl): up to 0.4.6 nothing far away had any AO under Ray Reconstruction. From
+// the start of the change on, the half-size pass is to hold the screen-space AO alone, since the ray traced AO it would mix in is no
+// longer traced. With SSAO off in the game's menu that pass does not run (CopyExternalAOTexture does), and ours is all there is.
+constexpr float kNoBlend = 1e-4f;       // meters
+std::atomic<bool> g_rt_far_ao{true};    // remote "rtfarao on|off"
+std::atomic<uint64_t> g_rt_far_ao_draws{0}, g_rt_far_ao_unknown{0};
+std::atomic<float> g_rt_far_ao_start{0.0f}, g_rt_far_ao_range{0.0f};
+
+void SplitAo(command_list* cmd_list, AoBlend& blend) {
+  blend = {};
+  EditBoundConstants(cmd_list, shader_stage::pixel, 2, 0, 16, [&blend](float* v) {
+    std::memcpy(blend.inv_proj, v, sizeof(blend.inv_proj));
+    return false;
+  });
+  EditBoundConstants(cmd_list, shader_stage::pixel, 2, 288, 2, [&blend](float* v) {
+    blend.start = v[0];
+    blend.range = v[1];
+    blend.known = std::isfinite(v[0]) && std::isfinite(v[1]) && blend.inv_proj[0] != 0.0f;
+    if (!blend.known || v[1] <= kNoBlend) return false;
+    v[1] = kNoBlend;
+    return true;
+  });
+  g_rt_far_ao_start = blend.start;
+  g_rt_far_ao_range = blend.range;
+  if (!blend.known && ++g_rt_far_ao_unknown == 1)
+    Log(reshade::log::level::warning, "Ambient occlusion: the game's change by distance was not readable, so far away there is none");
+}
+
+bool ReplaceAoUpscale(command_list* cmd_list, CmdData& data) {
   auto* const state = cmd_list->get_private_data<state_tracking>();
   device* const dev = cmd_list->get_device();
   if (state == nullptr || state->viewports.empty() || state->render_targets.empty() || state->render_targets[0] == 0)
@@ -5294,7 +5335,7 @@ bool StochasticAoUpscale(command_list* cmd_list, CmdData& data) {
   if (!g_ao_upscale.ready() && !g_ao_upscale_failed &&
       !g_ao_upscale.Init(reinterpret_cast<ID3D12Device*>(dev->get_native()))) {
     g_ao_upscale_failed = true;
-    Log(reshade::log::level::error, "Stochastic AO upscale unavailable: " + g_ao_upscale.status());
+    Log(reshade::log::level::error, "AO at the render size unavailable: " + g_ao_upscale.status());
   }
   if (g_ao_upscale_failed) return false;
   erdlss::AoUpscaleInputs in;
@@ -5323,6 +5364,17 @@ bool StochasticAoUpscale(command_list* cmd_list, CmdData& data) {
     in.full = reinterpret_cast<ID3D12Resource*>(g_rt_ao_copy.handle);
     in.full_format =
         static_cast<DXGI_FORMAT>(format_to_default_typed(dev->get_resource_desc(g_rt_ao_copy).texture.format));
+    if (const AoBlend& blend = data.ao_blend; blend.known) {
+      in.blend[0] = blend.start;
+      in.blend[1] = (std::max)(blend.range, kNoBlend);
+      std::memcpy(in.inv_proj, blend.inv_proj, sizeof(in.inv_proj));
+      if (++g_rt_far_ao_draws == 1) {
+        char line[160];
+        std::snprintf(line, sizeof(line), "Ambient occlusion: our rays up to %.0f m, the game's screen-space AO from %.0f m on",
+                      blend.start + blend.range, blend.start);
+        Log(reshade::log::level::info, line);
+      }
+    }
   }
   if (!ok || in.screen[2] == 0.0f || dev->get_resource_desc(dev->get_resource_from_view(state->render_targets[0]))
                                           .texture.format != format::r8_unorm)
@@ -5449,13 +5501,14 @@ bool OnDraw(command_list* cmd_list, uint32_t vertex_count, uint32_t instance_cou
   if (data->pass == Pass::kLightDir && DlssEnabled() && g_config.ray_reconstruction && g_nvidia_ready &&
       g_dlss.rr_available() && RayTracingActive())
     MakeRrGuides(cmd_list, *data);
-  if (data->pass == Pass::kAoReproj && RawMode() == 2)
+  if (data->pass == Pass::kAoScreen && g_rt_far_ao.load() && OurAoActive()) SplitAo(cmd_list, data->ao_blend);
+  if (data->pass == Pass::kAoReproj && RawMode() == 2 && !OurAoActive())
     EditBoundConstants(cmd_list, shader_stage::pixel, 2, 240, 1, [](float* v) {
       if (v[0] == 0.0f) return false;
       v[0] = 0.0f;  // g_vPrevFrameStrengh.x: no history
       return true;
     });
-  if (data->pass == Pass::kAoUpscale && (RawMode() == 2 || OurAoActive()) && StochasticAoUpscale(cmd_list, *data))
+  if (data->pass == Pass::kAoUpscale && (RawMode() == 2 || OurAoActive()) && ReplaceAoUpscale(cmd_list, *data))
     return true;
   if (data->pass == Pass::kMotionPrep) {
     std::lock_guard resource_lock(g_resource_cache_mutex);
@@ -5715,12 +5768,23 @@ std::atomic<int> g_rt_ao_alpha{-1}, g_rt_shadow_alpha{-1};  // l_enableAoAlpha, 
 std::atomic<float> g_rt_ao_length{0.0f};   // l_aoRayLengthRange.y in meters; 0 = the game's
 std::atomic<float> g_rt_shadow_far{0.0f};  // l_shadowMaxDist (1 opaque ray beyond it) in meters; 0 = the game's
 
+// Remote "rtgen" and "rtfarao": where the screen-space AO takes over from our rays.
+std::string FarAoText() {
+  char text[200];
+  std::snprintf(text, sizeof(text), "far AO %s: the screen-space AO from %.1f m on, all of it %.1f m farther (drawn %llu, unknown %llu)",
+                g_rt_far_ao.load() ? "on" : "off", g_rt_far_ao_start.load(), g_rt_far_ao_range.load(),
+                static_cast<unsigned long long>(g_rt_far_ao_draws.load()),
+                static_cast<unsigned long long>(g_rt_far_ao_unknown.load()));
+  return text;
+}
+
 // The fields of l_rayGenCB (96 bytes, rt_raygen.hlsl) the overrides touch.
 struct RayGenFields {
   uint32_t ao_samples = 0, shadow_samples = 0;  // bytes 0 and 4
   float ao_length = 0;                          // byte 52 (l_aoRayLengthRange.y)
   uint32_t ao_alpha = 0, shadow_alpha = 0;      // bytes 72 and 76
   float shadow_far = 0;                         // byte 88 (l_shadowMaxDist)
+  float ao_far = 0;                             // byte 92 (l_aoMaxDist), only read
 
   static RayGenFields Read(const uint8_t* cb) {
     RayGenFields f;
@@ -5730,6 +5794,7 @@ struct RayGenFields {
     std::memcpy(&f.ao_alpha, cb + 72, 4);
     std::memcpy(&f.shadow_alpha, cb + 76, 4);
     std::memcpy(&f.shadow_far, cb + 88, 4);
+    std::memcpy(&f.ao_far, cb + 92, 4);
     return f;
   }
   void Write(uint8_t* cb) const {
@@ -5846,10 +5911,10 @@ std::string RayGenFieldsText() {
     seen = g_rt_seen_fields;
   }
   const auto describe = [](const RayGenFields& f) {
-    char text[160];
-    std::snprintf(text, sizeof(text), "rays AO %u, shadows %u; alpha test AO %u, shadows %u; AO length %.2f m; "
-                  "shadows opaque (1 ray) beyond %.1f m", f.ao_samples, f.shadow_samples, f.ao_alpha, f.shadow_alpha,
-                  f.ao_length, f.shadow_far);
+    char text[192];
+    std::snprintf(text, sizeof(text), "rays AO %u, shadows %u; alpha test AO %u, shadows %u; AO length %.2f m, traced up to "
+                  "%.1f m; shadows opaque (1 ray) beyond %.1f m", f.ao_samples, f.shadow_samples, f.ao_alpha, f.shadow_alpha,
+                  f.ao_length, f.ao_far, f.shadow_far);
     return std::string(text);
   };
   const auto alpha = [](int v) { return std::string(v < 0 ? "game" : v != 0 ? "on" : "off"); };
@@ -6782,9 +6847,12 @@ void OnReshadePresent(effect_runtime* runtime) {
              (OurAoActive() ? (CustomRaysRecent() ? "on" : "waiting for output") : "off") +
              ": game AO dispatches skipped " + std::to_string(g_rt_ao_skipped.load()) + ", copies " +
              std::to_string(g_rt_ao_copies.load()) + " (failed " + std::to_string(g_rt_ao_copy_failed.load()) +
-             "), drawn " + std::to_string(g_ao_upscales.load()) + "; frame index writes " +
+             "), drawn " + std::to_string(g_ao_upscales.load()) + "; " + FarAoText() + "; frame index writes " +
              std::to_string(g_rt_frame_index_writes.load()) + " (failed " + std::to_string(g_rt_frame_index_fails.load()) +
              ")";
+  } else if (command == "rtfarao") {  // "rtfarao on|off": the game's screen-space AO past the reach of our AO rays
+    if (!arg.empty()) g_rt_far_ao = arg != "off";
+    result = FarAoText();
   } else if (command == "rtsamples") {
     if (!arg.empty()) {
       g_rt_ao_samples = static_cast<uint32_t>(std::clamp(std::atoi(arg.c_str()), 0, 16));
