@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.4.7 (2026-12-22)
+
+- From 0.4.3 or later, replace only `EldenRingDLSS.addon64`. The NVIDIA files and ReShade 6.9.1 stay the same. Keep your INI files.
+- **Distant trees, rocks and cliffs have their ambient occlusion back under Ray Reconstruction.** The rays for it only reach the
+  surroundings of the camera. Farther away the game changes to ambient occlusion computed from the picture, but since 0.2.0 the
+  add-on's own rays (`RtShadowRayGen=4`, the default) left that part out. With Ray Reconstruction on, nothing beyond 110 m had any (in
+  some cutscenes much nearer), and it looked flat. The game's now takes over there, as it does without Ray Reconstruction. In a test
+  view at 4K, the distance has 1.86 stops from dark to bright instead of 1.61, and the game's own picture has 1.84. Sun shadows were not
+  affected. Thanks to the player who noticed it.
+  [What was found](docs/raytracing.md#far-from-the-camera-where-the-rays-end-2026-12-22-fixed-in-047).
+
 ## 0.4.6 (2026-12-22)
 
 - From 0.4.3, 0.4.4 or 0.4.5, replace only `EldenRingDLSS.addon64`. The NVIDIA files and ReShade 6.9.1 stay the same. Keep your

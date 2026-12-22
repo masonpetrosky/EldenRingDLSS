@@ -1,8 +1,8 @@
 # Elden Ring DLSS player support
 
-## Updating to 0.4.6
+## Updating to 0.4.7
 
-From 0.4.3, 0.4.4 or 0.4.5, close the game, back up your profile and replace only `EldenRingDLSS.addon64`. The NVIDIA
+From 0.4.3 or later, close the game, back up your profile and replace only `EldenRingDLSS.addon64`. The NVIDIA
 files and ReShade 6.9.1 stay the same. The rest of this section is for older versions.
 
 Use [ReShade 6.9.1 with full add-on support](https://reshade.me/). Avoid 6.9.0.
@@ -29,6 +29,7 @@ older add-on, Ray Reconstruction could run while custom rays were missing.
 | The game takes 14 GB of memory or more with DLSS, or stutters on a PC with 16 GB | Update to 0.4.6. Before, a search of the add-on made Windows back all the memory the game had reserved, about 8 GB more than it used. With 0.4.6 the game took 6 to 6.6 GB on our test PC at 4K. |
 | Rain confined to a corner or a zoom when resting | Test 0.4.3 or later in rain or rest at a Site of Grace at the same scale. If another effect is clipped, name the area, effect and camera direction. |
 | DLSS switches off at 80% or 85% | Update, check Enabled, then select the scale again. The overlay should say Quality and show the requested render dimensions. At 100% it should say DLAA. |
+| With Ray Reconstruction, distant trees and cliffs look flat, or shadows far away seem weaker | Fixed in 0.4.7: from 0.2.0 on, there was no ambient occlusion beyond about 110 m. In older versions, `RtShadowRayGen=0` in the INI uses the game's own rays, which have it. |
 | Shimmer with Ray Reconstruction | Keep tree motion vectors on. RR foliage stability defaults to 1.00 for preset F. Try a lower value if branches look soft or leave trails. 0 disables the hint. |
 | Distant tree shimmer | Keep `WindTrees=1` and try `WindTreeDistance=50` in the overlay or INI. This fades out tree wind motion between 37.5 and 50 metres. Camera motion stays active. Set the distance to 0 to restore unlimited range. `WindTrees=0` disables tree wind motion at every distance. |
 | Strong moving shadows or fine foliage that crawls | Compare the same view with Frame Generation off. Try 67% or 100% with preset K. Restart after setting the scale so the texture mip bias matches it. Lighting, wind and camera motion all matter. |

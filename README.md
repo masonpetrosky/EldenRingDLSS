@@ -1,6 +1,6 @@
 # Elden Ring DLSS
 
-**Updating to 0.4.6?** From 0.4.3, 0.4.4 or 0.4.5, replace only `EldenRingDLSS.addon64` and keep your INI files.
+**Updating to 0.4.7?** From 0.4.3 or later, replace only `EldenRingDLSS.addon64` and keep your INI files.
 From 0.4.1 or 0.4.2, replace `EldenRingDLSS.addon64`, `nvngx_dlss.dll` and `nvngx_dlssd.dll` together.
 Use [ReShade 6.9.1 with full add-on support](https://reshade.me/). On 6.8 or 6.9.0, also replace
 `ReShade64.asi` with the full add-on build of 6.9.1.

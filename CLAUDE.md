@@ -9,15 +9,15 @@ docs below. This repository is public, so per-machine notes, player reports and 
 - A ReShade add-on (D3D12, C++) loaded offline through me3. It replaces Elden Ring's TAA with DLSS or Ray
   Reconstruction (RR), and adds motion vectors for foliage, trees and characters, native-size water reflections, our own
   shadow and AO rays, Reflex and optional Frame Generation (FG).
-- Released: **0.4.6** (2026-12-22, tag `v0.4.6`) on GitHub and Nexus 11315. Needs ReShade 6.9.1 with full
+- Released: **0.4.7** (2026-12-22, tag `v0.4.7`) on GitHub and Nexus 11315. Needs ReShade 6.9.1 with full
   add-on support (API 21); ships DLSS 310.9.16. Tested on game 1.17.2 (`eldenring.exe` 2.7.2.0).
+- 0.4.7 gives the distance its AO back under RR: with our rays, nothing past their reach (110 m on the maps) had any since 0.2.0. The
+  game's screen-space AO now takes over there (`docs/raytracing.md`, "Far from the camera").
 - 0.4.6 holds distant grass still at 50% and 33% (`EvenJitter`: camera positions chosen for the running DLSS model) and shows what
   the game fades as half-transparent (`SmoothFades`: its dither pattern moves every frame). DLSS is told the right camera offset from
   the first frame, and the game takes 8 GB less memory while upscaling. 0.4.5 added problem reports (F8 saves a zip) and works around
   light that drops out after loading (`LightZoneFix`). What the zip passed in the game, and what was not covered:
   `docs/handoff.md`, first section.
-- On `main` since 0.4.6: under RR with our rays, nothing past their reach (110 m on the maps) had any AO since 0.2.0. The game's
-  screen-space AO now takes over there (`docs/raytracing.md`, "Far from the camera").
 
 ## Where to look
 
@@ -95,7 +95,7 @@ pwsh tools/package.ps1                                         # release zip in 
 
 1. With ray tracing on, some grass still flickers at 50%, the noise of its few shadow rays (`docs/raytracing.md`, "Boiling grass").
    0.4.6 calmed only the ground farther away there.
-2. Watch for player reports on 0.4.6 (Nexus posts, GitHub issues). For faults we cannot reproduce, ask for a report zip instead of
+2. Watch for player reports on 0.4.7 (Nexus posts, GitHub issues). For faults we cannot reproduce, ask for a report zip instead of
    hunting them in long play sessions.
 3. Brief dark flashes at high frame rates: no reliable reproducer, so claim no fix (`docs/support.md`). Record suspects with
    `tools/flash_watch`; Mistwood is the next place to try.

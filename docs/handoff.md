@@ -1,5 +1,25 @@
 # Elden Ring DLSS handoff
 
+## 0.4.7 · 2026-12-22
+
+The package was tested on 2026-12-22 from its own zip: offline me3 profile, save copy, ReShade 6.9.1, game 1.17.2, RTX 5070 Ti with
+driver 621.47, 4K HDR. SHA-256 of `EldenRingDLSS-0.4.7.zip`: 8c45308c84274cbb69e4cde2753b32c6f4d57f73738e8cc8afe4dc56f0691bfe.
+That file is the release. Repeat the checks after a rebuild.
+
+- **AO far from the camera under RR** is the only change
+  ([raytracing.md](raytracing.md#far-from-the-camera-where-the-rays-end-2026-12-22-fixed-in-047), with the measurements). One start
+  compared it on and off, with the game's rays, without RR and with the game's TAA, at 100 and 50%.
+- **RT Maximum, RR and FG 2x** at 50% as a fresh install. 1,556 frames, 0 failed, RR and FG running, 160,618 passes corrected, 0
+  constants dropped. Shadow and AO rays redirected, 0 failed or unmapped, `missing` 0. The change by distance was read and drawn in all
+  1,473 RR frames.
+- **Ray tracing off, DLAA**, with the settings file of 0.4.3 and only the add-on replaced: model K, 2,030 camera offsets right and 0
+  wrong, 6.3 GB in memory, no setting written back.
+- **Problem report.** 3.6 MB in HDR with RR and FG, with no user name, PC name or Steam ID in it.
+- **One start stayed on the loading screen** for the 40 seconds it was given. Other programs had used up the PC's memory at that moment
+  (1 GB of commit left), and the same files started normally right after. Its log has no warning the good one lacks.
+- **Not covered:** cutscenes (their distances run from 10 to 800 m), the lower ray tracing levels, SSAO off in the menu, other GPUs, places
+  beyond the start of Limgrave, combat and long sessions. HDR off, scale changes and combat were last checked for 0.4.6.
+
 ## 0.4.6 · 2026-12-22
 
 The package was tested on 2026-12-22 from its own zip: offline me3 profile, save copy, ReShade 6.9.1, game 1.17.2, RTX 5070 Ti with
