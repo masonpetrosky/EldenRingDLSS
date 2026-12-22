@@ -29,7 +29,7 @@ Search the long documents by heading and read only the section you need.
 | SR and RR model timings | `tools/dlss_bench/README.md` |
 | Recording one-frame flashes, and what the recorder misses | `tools/flash_watch/README.md` |
 
-Code: `src/addon.cpp` holds the ReShade events and the frame flow; `dlss`, `render_scale`, `stretch`, `taa_jitter` do the
+Code: `src/addon.cpp` holds the ReShade events and the frame flow; `dlss`, `render_scale`, `stretch`, `taa_jitter`, `fade_pattern` do the
 upscaling; `wind*`, `tree_*`, `skin_motion`, `pre_lists` the motion vectors; `rt_*`, `rr_guides`, `ao_upscale` the ray
 tracing; `water_ssr`, `object_blur`, `reflex`, `frame_generation` are what they say.
 
@@ -37,7 +37,7 @@ tracing; `water_ssr`, `object_blur`, `reflex`, `frame_generation` are what they 
 
 ```
 pwsh build.ps1 -Tests                                          # add-on plus the offline regression checks
-build/erdlss_regressions.exe --gpu third_party/dlss/bin/rel    # NGX; also --npc, --trees, --water, --report <folder>
+build/erdlss_regressions.exe --gpu third_party/dlss/bin/rel    # NGX; also --npc, --trees, --water, --fades, --report <folder>
 build/erdlss_regressions.exe --exe "<path to eldenring.exe>"   # version-specific lookups; first step after a game update
 pwsh tools/deploy.ps1 -Target dev                              # game closed; profile eldenring-dlss-dev
 pwsh tools/remote.ps1 "<command>"                              # drive the running dev build

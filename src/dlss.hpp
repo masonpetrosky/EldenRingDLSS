@@ -65,7 +65,8 @@ class Dlss {
   bool rr_available() const { return rr_available_; }
   bool feature_rr() const { return rr_; }
   int feature_preset() const { return preset_; }
-  int reported_model() const { return reported_model_; }
+  // The model that runs: what NGX reported, or else what was asked for or is NVIDIA's default. 0: none, or RR's default.
+  int model() const { return model_; }
   bool descriptor_failed() const { return descriptor_failed_; }
   bool has_feature() const { return feature_ != nullptr; }
   uint32_t feature_width() const { return width_; }  // output size
@@ -101,7 +102,7 @@ class Dlss {
   bool available_ = false;
   bool prefer_k_ = false;
   int preset_ = 0;
-  int reported_model_ = 0;
+  int model_ = 0;
   bool rr_available_ = false;
   bool rr_ = false;  // the feature is Ray Reconstruction
   uint32_t width_ = 0;

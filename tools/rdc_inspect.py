@@ -4,7 +4,8 @@ Run inside RenderDoc's embedded Python (qrenderdoc.exe --python tools/rdc_inspec
   ER_RDC   path to the .rdc capture
   ER_OUT   output directory
   ER_EIDS  comma-separated event IDs to inspect
-  ER_SAVE  optional: "1" to also save every bound texture (raw .bin + .png preview)
+  ER_SAVE  optional: "1" to also save every bound texture (raw .bin + .png preview); a larger number saves only those at
+           most that wide, e.g. 64 for noise and dither patterns
 For each event writes eid_<n>/state.txt (bindings, value ranges, constant buffers) and the shader
 disassembly per stage, then exits the RenderDoc process.
 """
@@ -17,7 +18,7 @@ import renderdoc as rd
 CAPTURE = os.environ["ER_RDC"]
 OUT_DIR = os.environ["ER_OUT"]
 EIDS = [int(x) for x in os.environ["ER_EIDS"].split(",") if x.strip()]
-SAVE = os.environ.get("ER_SAVE") == "1"
+SAVE = int(os.environ.get("ER_SAVE") or 0)
 os.makedirs(OUT_DIR, exist_ok=True)
 LOG = open(os.path.join(OUT_DIR, "inspect.log"), "a", encoding="utf-8")
 
@@ -159,7 +160,7 @@ def inspect(controller, eid, textures, buffers, names, targets):
             lines.append("  DSV %s view=%s" % (describe(depth.resource), depth.format.Name()))
     if SAVE:
         for key in sorted(seen):
-            if key in textures:
+            if key in textures and (SAVE == 1 or textures[key].width <= SAVE):
                 save_texture(controller, textures[key].resourceId, os.path.join(out, "tex%d" % key))
     with open(os.path.join(out, "state.txt"), "w", encoding="utf-8") as f:
         f.write("\n".join(lines) + "\n")

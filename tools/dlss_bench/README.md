@@ -62,3 +62,20 @@ then time 300 evaluations. Use `--reverse` on alternating sweeps to reduce order
 run ranges and the reported model before interpreting small differences. The checker rejects
 overrides, missing or repeated cases, bad dimensions, non-finite times and conflicting reports.
 The main and legacy sweeps used two runs at 1080p and 1440p, three at 4K, for 126,000 timed evaluations.
+
+## Replaying the game's frames
+
+`dlss_replay.exe` runs frames through DLSS outside the game and saves the brightness it shows, frame by frame. That compares jitter
+positions and fade patterns with the real models without wind, exposure or fog in between. `replay.py` writes its jobs and reads the
+results. `jitter_cycles.py` is the finished comparison (needs numpy and scipy, and a development build with the remote):
+
+1. Write position files into the add-on's `shots` folder: evenly spread sets of n positions (`s16=16/2`) or grids (`4x4=4x4`).
+   `python tools/dlss_bench/jitter_cycles.py design <shots> 8x8=8x8 4x4=4x4 s16=16/2`
+2. In the game, with DLSS upscaling, the camera still and the remote's `fades off`, dump one round per set: `jitter @4x4`, then
+   `mv 16 t4x4`. `jitter 32` takes the first 32 of the game's series. Before and after all others: `jitter @8x8` with `mv 64 tref` and
+   `mv 64 tref2`, the true picture. `jitter 0` and `fades on` go back to normal.
+3. `python tools/dlss_bench/jitter_cycles.py score <shots> t --models MK`
+
+It prints the flicker (per pixel, slightly blurred, and of the worst tenth) and the error of the still picture. A dumped round repeats
+without end, so what the wind moves within it jumps back each time. Compare rounds of similar length, and check the winner in the
+running game.

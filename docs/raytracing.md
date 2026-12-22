@@ -168,6 +168,11 @@ different subset and the average drifts. Fewer rays (Low) mean more variance per
 have no jitter or frame index, so keeping the game's 8-step counter would not help. Static detail shows the dot
 pattern at 16 phases, so no cycle length suits both.
 
+Since 0.4.6 SR gets 12 to 24 positions ([recon.md](recon.md#the-order-of-the-jitter-changed-in-046)), inside the denoiser's
+window. At the chapel outside the Stranded Graveyard at 50% this calms the far ground (visibly flickering pixels 0.6 to 0.1% on
+Low, 2.1 to 0.6% on Maximum) but not the grass about 70 m away: 22 against 21% on Low, 18 against 15% on Maximum, and 14 to 16%
+with RR. There the noise of the few rays outweighs the cycle.
+
 Candidate fixes: a longer denoiser history while the jitter cycle is long (feedbackWeight, editable per dispatch like
 the post-processing constants: dev remote `rtfeedback <weight>`; risk: shadows lagging behind moving objects), or
 Ray Reconstruction (replaces the denoiser and handles jittered noisy input by design).

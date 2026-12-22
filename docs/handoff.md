@@ -20,7 +20,7 @@ That file is the release. Repeat the checks after a rebuild.
 - **Problem report.** Twenty seconds save as 3 to 6 MB. Recording costs 0.02 ms a frame at 67% and 0.28 ms at 33%. F8, the notification
   sound, live scale changes while recording and the files' privacy were checked: no user name, PC name or Steam ID in them.
 - **Not covered:** other GPUs, combat and long sessions.
-- **Known, not fixed.** Both at 50%:
+- **Known, not fixed** (both fixed in 0.4.6, and the first was not the shadows: see `docs/recon.md`). Both at 50%:
   - Soft shadow edges on grass 50 to 100 m away flicker by 2 to 9 brightness steps out of 255 (0.5 at 100%), in 0.4.4 too. Fewer jitter
     positions helped in some recordings and not in others.
   - Some far trees (top right of the view from the chapel stairs) show combs and slanted lines about 4 pixels apart, faint at 67% and
@@ -304,7 +304,7 @@ pwsh -NoProfile -File tools/package.ps1               # release zip in dist\ (ve
 - `tools/mem.py` reads, searches and writes the running game's memory from outside; works under RenderDoc too.
 - Analysis scripts in `tools/` (Python venv at `.tools\venv`): `mv_check.py` (motion dumps), `shots.py`,
   `wind_check.py`, `tree_check.py`, `prepass_check.py`, `blue_noise.py` (regenerates `src/blue_noise.hlsli`).
-- RenderDoc 1.46 is in the shared `Documents\Tools\RenderDoc`, launched through the `eldenring-recon` me3 profile (user presses F12;
+- RenderDoc 1.46 is in the shared `Documents\Tools\RenderDoc`, launched through an me3 profile whose only native is `renderdoc.dll` with `load_early = true` (F12;
   captures land in `%LOCALAPPDATA%\Temp\RenderDoc`, moved to `captures/`). Newest: `er117_npcs_f978.rdc` (a soldier
   and sheep moving, motion blur off; analysis in `captures/npcs/`), `er117_rtmax_*` (ray tracing; its DXIL libraries
   dumped to `captures/rtlibs/` by `tools/rdc_rtlibs.py`). Scripts: `qrenderdoc.exe --python tools/rdc_*.py` with

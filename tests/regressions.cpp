@@ -15,6 +15,7 @@
 #include <cstdio>
 #include <numeric>
 #include <random>
+#include <set>
 #include <stdexcept>
 
 // Dlss's log callback normally runs inside ReShade. Only logging is provided in this standalone process.
@@ -28,6 +29,90 @@ void Check(bool ok, const char* description) {
   if (!ok) throw std::runtime_error(description);
   ++checks;
 }
+
+// A D3D12 device with the debug layer when it is installed (on the GPU too if asked), a direct queue and one list for the GPU
+// checks below.
+struct GpuTest {
+  bool validated = false;
+  Microsoft::WRL::ComPtr<ID3D12Device> device;
+  Microsoft::WRL::ComPtr<ID3D12CommandQueue> queue;
+  Microsoft::WRL::ComPtr<ID3D12CommandAllocator> allocator;
+  Microsoft::WRL::ComPtr<ID3D12GraphicsCommandList> list;
+  Microsoft::WRL::ComPtr<ID3D12Fence> fence;
+  HANDLE event = nullptr;
+  uint64_t fence_value = 0;
+
+  explicit GpuTest(bool on_gpu = false) {
+    Microsoft::WRL::ComPtr<ID3D12Debug1> debug;
+    validated = SUCCEEDED(D3D12GetDebugInterface(IID_PPV_ARGS(&debug)));
+    if (validated) debug->EnableDebugLayer();
+    if (validated && on_gpu) debug->SetEnableGPUBasedValidation(TRUE);
+    Microsoft::WRL::ComPtr<IDXGIFactory6> factory;
+    Microsoft::WRL::ComPtr<IDXGIAdapter1> adapter;
+    Check(SUCCEEDED(CreateDXGIFactory2(0, IID_PPV_ARGS(&factory))), "create DXGI factory");
+    Check(SUCCEEDED(factory->EnumAdapterByGpuPreference(0, DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE,
+                                                       IID_PPV_ARGS(&adapter))), "select GPU");
+    Check(SUCCEEDED(D3D12CreateDevice(adapter.Get(), D3D_FEATURE_LEVEL_12_0, IID_PPV_ARGS(&device))),
+          "create D3D12 device");
+    const D3D12_COMMAND_QUEUE_DESC queue_desc = {};
+    Check(SUCCEEDED(device->CreateCommandQueue(&queue_desc, IID_PPV_ARGS(&queue))), "create queue");
+    Check(SUCCEEDED(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&allocator))),
+          "create allocator");
+    Check(SUCCEEDED(device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, allocator.Get(), nullptr,
+                                             IID_PPV_ARGS(&list))), "create list");
+    Check(SUCCEEDED(list->Close()), "close the new list");
+    Check(SUCCEEDED(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence))), "create fence");
+    event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    Check(event != nullptr, "create completion event");
+  }
+  ~GpuTest() {
+    if (event != nullptr) CloseHandle(event);
+  }
+  GpuTest(const GpuTest&) = delete;
+  GpuTest& operator=(const GpuTest&) = delete;
+
+  ID3D12GraphicsCommandList* Begin() {
+    Check(SUCCEEDED(allocator->Reset()) && SUCCEEDED(list->Reset(allocator.Get(), nullptr)), "reset the list");
+    return list.Get();
+  }
+  // Closes and executes the list, then waits until the GPU is done with everything on the queue.
+  void Finish(const char* what) {
+    Check(SUCCEEDED(list->Close()), "close the list");
+    ID3D12CommandList* lists[] = {list.Get()};
+    queue->ExecuteCommandLists(1, lists);
+    Wait(what);
+  }
+  // Waits until the GPU is done with everything on the queue.
+  void Wait(const char* what) {
+    ++fence_value;
+    Check(SUCCEEDED(queue->Signal(fence.Get(), fence_value)) &&
+              SUCCEEDED(fence->SetEventOnCompletion(fence_value, event)) &&
+              WaitForSingleObject(event, 10000) == WAIT_OBJECT_0,
+          what);
+  }
+  // Errors and warnings of the debug layer.
+  void CheckDebugLayer() {
+    if (!validated) return;
+    Microsoft::WRL::ComPtr<ID3D12InfoQueue> info;
+    if (FAILED(device.As(&info))) return;
+    uint64_t complaints = 0;
+    for (UINT64 i = 0, n = info->GetNumStoredMessages(); i < n; ++i) {
+      SIZE_T size = 0;
+      info->GetMessage(i, nullptr, &size);
+      std::vector<uint8_t> buffer(size);
+      auto* const message = reinterpret_cast<D3D12_MESSAGE*>(buffer.data());
+      if (FAILED(info->GetMessage(i, message, &size)) || message->Severity > D3D12_MESSAGE_SEVERITY_WARNING) continue;
+      // Buffers always start in the common state, whatever state they were created with, and a clear to another value than the
+      // texture was made for is only slower.
+      if (message->ID == D3D12_MESSAGE_ID_CREATERESOURCE_STATE_IGNORED ||
+          message->ID == D3D12_MESSAGE_ID_CLEARDEPTHSTENCILVIEW_MISMATCHINGCLEARVALUE)
+        continue;
+      std::fprintf(stderr, "D3D12: %s\n", message->pDescription);
+      ++complaints;
+    }
+    Check(complaints == 0, "the D3D12 debug layer must have nothing to say");
+  }
+};
 
 void CheckWeatherParticles() {
   Check(IsWeatherDraw("PS_VFX_SingleTextureCheapAboveShadow") &&
@@ -155,24 +240,10 @@ std::map<std::string, std::string> ReadZip(const fs::path& path) {
 // The brightness picture on the GPU: left half 1, right half 4, with a NaN that must not spread.
 void CheckReportPicture() {
   using Microsoft::WRL::ComPtr;
-  ComPtr<ID3D12Device> device;
-  ComPtr<ID3D12CommandQueue> queue;
-  ComPtr<ID3D12CommandAllocator> allocator;
-  ComPtr<ID3D12GraphicsCommandList> list;
-  ComPtr<ID3D12Fence> fence;
+  GpuTest gpu(true);
+  ID3D12Device* const device = gpu.device.Get();
+  ID3D12GraphicsCommandList* const list = gpu.Begin();
   ComPtr<ID3D12Resource> scene, upload;
-  // With Windows' Graphics Tools installed, D3D12's own checks watch the commands, also on the GPU.
-  ComPtr<ID3D12Debug1> debug;
-  if (SUCCEEDED(D3D12GetDebugInterface(IID_PPV_ARGS(&debug)))) {
-    debug->EnableDebugLayer();
-    debug->SetEnableGPUBasedValidation(TRUE);
-  }
-  const D3D12_COMMAND_QUEUE_DESC queue_desc = {};
-  Check(SUCCEEDED(D3D12CreateDevice(nullptr, D3D_FEATURE_LEVEL_12_0, IID_PPV_ARGS(&device))) &&
-            SUCCEEDED(device->CreateCommandQueue(&queue_desc, IID_PPV_ARGS(&queue))) &&
-            SUCCEEDED(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&allocator))) &&
-            SUCCEEDED(device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, allocator.Get(), nullptr, IID_PPV_ARGS(&list))) &&
-            SUCCEEDED(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence))), "create a device for the picture");
   constexpr uint32_t w = 1280, h = 720, pitch = w * 8;
   D3D12_HEAP_PROPERTIES heap = {};
   heap.Type = D3D12_HEAP_TYPE_DEFAULT;
@@ -208,13 +279,10 @@ void CheckReportPicture() {
   barrier.Transition = {scene.Get(), 0, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS};
   list->ResourceBarrier(1, &barrier);
   erdlss::ReportPicture picture;
-  Check(picture.Record(list.Get(), scene.Get(), 10) && picture.Record(list.Get(), scene.Get(), 11), "record two pictures");
-  Check(!picture.Record(list.Get(), upload.Get(), 12) && !picture.failed(), "an unsupported format is left out, not a failure");
-  Check(SUCCEEDED(list->Close()), "the picture's commands must be valid");
-  ID3D12CommandList* lists[] = {list.Get()};
-  queue->ExecuteCommandLists(1, lists);
-  Check(SUCCEEDED(queue->Signal(fence.Get(), 1)) && SUCCEEDED(fence->SetEventOnCompletion(1, nullptr)) &&
-            device->GetDeviceRemovedReason() == S_OK, "run the picture on the GPU");
+  Check(picture.Record(list, scene.Get(), 10) && picture.Record(list, scene.Get(), 11), "record two pictures");
+  Check(!picture.Record(list, upload.Get(), 12) && !picture.failed(), "an unsupported format is left out, not a failure");
+  gpu.Finish("run the picture on the GPU");
+  Check(device->GetDeviceRemovedReason() == S_OK, "the picture must not end the device");
   std::vector<uint64_t> taken;
   bool right = true;
   const auto take = [&](uint64_t frame, const uint8_t* tiles) {
@@ -234,11 +302,8 @@ void CheckReportPicture() {
   Check(taken.size() == 2 && taken[1] == 11 && right, "each picture once, with a tenth of a stop per step");
   // More frames than slots, each in a list of its own, as in the game.
   for (uint64_t frame = 100; frame < 130; ++frame) {
-    Check(SUCCEEDED(allocator->Reset()) && SUCCEEDED(list->Reset(allocator.Get(), nullptr)) &&
-              picture.Record(list.Get(), scene.Get(), frame) && SUCCEEDED(list->Close()), "record one frame's picture");
-    queue->ExecuteCommandLists(1, lists);
-    Check(SUCCEEDED(queue->Signal(fence.Get(), frame)) && SUCCEEDED(fence->SetEventOnCompletion(frame, nullptr)),
-          "run one frame's picture");
+    Check(picture.Record(gpu.Begin(), scene.Get(), frame), "record one frame's picture");
+    gpu.Finish("run one frame's picture");
     picture.Collect(frame, take);
   }
   picture.Collect(200, take);
@@ -262,39 +327,21 @@ void CheckReportPicture() {
       }
   };
   for (uint64_t frame = 300; frame < 330; ++frame) {
-    Check(SUCCEEDED(allocator->Reset()) && SUCCEEDED(list->Reset(allocator.Get(), nullptr)), "reset the list");
+    gpu.Begin();
     if (frame == 300) {
       barrier.Transition = {scene.Get(), 0, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE};
       list->ResourceBarrier(1, &barrier);
     }
-    Check(light.Record(list.Get(), whole, 2, w, h, frame) && light.Record(list.Get(), quarter, 1, w / 2, h / 2, frame) &&
-              light.Record(list.Get(), buffers, 1, w, h, frame) && !light.failed() && SUCCEEDED(list->Close()),
+    Check(light.Record(list, whole, 2, w, h, frame) && light.Record(list, quarter, 1, w / 2, h / 2, frame) &&
+              light.Record(list, buffers, 1, w, h, frame) && !light.failed(),
           "draw one frame's light, and leave out what is not a texture");
-    queue->ExecuteCommandLists(1, lists);
-    Check(SUCCEEDED(queue->Signal(fence.Get(), frame)) && SUCCEEDED(fence->SetEventOnCompletion(frame, nullptr)),
-          "run one frame's light");
+    gpu.Finish("run one frame's light");
     light.Collect(frame, take_light);
     Check(lit.size() == (frame < 306 ? 0 : frame - 305), "take each frame's light once the GPU is done with it");
   }
   light.Collect(400, take_light);
   Check(lit.size() == 30 && lit[0] == 300 && lit[29] == 329 && right, "the light of every frame, in order");
-  ComPtr<ID3D12InfoQueue> messages;
-  if (debug != nullptr && SUCCEEDED(device.As(&messages))) {
-    uint64_t wrong = 0;
-    for (UINT64 i = 0; i < messages->GetNumStoredMessages(); ++i) {
-      SIZE_T size = 0;
-      messages->GetMessage(i, nullptr, &size);
-      std::vector<char> bytes(size);
-      auto* const message = reinterpret_cast<D3D12_MESSAGE*>(bytes.data());
-      if (FAILED(messages->GetMessage(i, message, &size)) || message->Severity > D3D12_MESSAGE_SEVERITY_WARNING) continue;
-      // Buffers always start in the common state; Windows says so about the state they were created with.
-      if (message->ID == D3D12_MESSAGE_ID_CREATERESOURCE_STATE_IGNORED) continue;
-      std::printf("D3D12: %s\n", message->pDescription);
-      ++wrong;
-    }
-    std::printf("D3D12's own checks: %llu complaints\n", static_cast<unsigned long long>(wrong));
-    Check(wrong == 0, "D3D12's own checks must have nothing to say about the pictures");
-  }
+  gpu.CheckDebugLayer();
   picture.Shutdown();
   light.Shutdown();
 }
@@ -463,12 +510,74 @@ void CheckRestBlur() {
   Check(!FixBokehScales(unrelated, 4, 0.5f, 0.5f), "ignore mismatched, unused, native and invalid pairs");
 }
 
+void CheckJitterSets() {
+  using namespace erdlss::jitter_sets;
+  using dlss_models::kK, dlss_models::kL, dlss_models::kM;
+  using Numbers = std::span<const uint32_t>;
+  const auto choose = [](uint32_t width, uint32_t height, int model, bool even = true) {
+    return ChooseJitter(width, height, 3840, 2160, model, false, even);
+  };
+  const auto same = [](Numbers a, Numbers b) { return std::ranges::equal(a, b); };
+  const auto gives = [&](int model, Numbers set, std::initializer_list<std::array<uint32_t, 2>> sizes) {
+    return std::ranges::all_of(sizes, [&](const auto& size) { return same(choose(size[0], size[1], model), set); });
+  };
+  Check(choose(3840, 2160, kK).empty() && choose(3840, 2160, kM).empty() && choose(3840, 2160, 0, false).empty(),
+        "the game's jitter at native size");
+  Check(ChooseJitter(0, 0, 0, 0, 0, false, true).empty(), "no jitter of ours before the first frame");
+  for (const int model : {kL, kM})
+    Check(gives(model, kSlanted12, {{1268, 712}, {1920, 1080}, {2228, 1252}, {2560, 1440}, {3264, 1836}}), "a short cycle for L and M");
+  for (const int model : {5, 10, kK, 0}) {
+    Check(gives(model, kGrid6x4, {{1268, 712}, {2228, 1252}, {2536, 1428}}), "6 x 4 at a third and between a half and two thirds");
+    Check(gives(model, kGrid4x4, {{1920, 1080}, {2572, 1448}, {3264, 1836}}), "4 x 4 at a half and above two thirds");
+    Check(gives(model, kGrid6x3, {{2560, 1440}}) && same(ChooseJitter(1280, 720, 1920, 1080, model, false, true), kGrid6x3),
+          "6 x 3 at exactly two thirds");
+  }
+  Check(choose(2560, 1440, kK, false).size() == 18 && choose(1920, 1080, kM, false).size() == 32 &&
+            choose(1268, 712, kL, false).size() == 64, "the long cycle without EvenJitter");
+  Check(RenderScaleSetting(0.67f) == 2.0f / 3.0f && RenderScaleSetting(0.667f) == 2.0f / 3.0f, "Quality is two thirds");
+  Check(EngineRenderSize(3840, RenderScaleSetting(0.67f)) == 2560 && EngineRenderSize(2160, RenderScaleSetting(0.67f)) == 1440,
+        "Quality renders 1440p for 4K");
+  Check(RenderScaleSetting(0.66f) == 0.66f && RenderScaleSetting(0.1f) == kMinRenderScale && RenderScaleSetting(2) == 1.0f,
+        "other scales stay as they are, within the limits");
+
+  // The recipes of the sets: the numbers of the game's series closest to these places.
+  using erdlss::Halton;
+  std::vector<uint32_t> numbers;
+  const auto nearest = [](float x, float y) {
+    uint32_t best = 0;
+    float distance = 0.02f;  // render pixels
+    for (uint32_t i = 1; i <= erdlss::TaaJitter::kSeries; ++i)
+      if (const float d = std::hypot(Halton(i, 2) - x, Halton(i, 3) - y); d < distance) best = i, distance = d;
+    return best;
+  };
+  for (const uint32_t column : {0, 4, 11, 3, 7, 10, 6, 2, 1, 9, 5, 8})
+    numbers.push_back(nearest((column + 0.5f) / 12, ((5 * column + 9) % 12 + 0.5f) / 12));
+  Check(same(numbers, kSlanted12), "the slanted set");
+  const auto check_grid = [&](uint32_t columns, uint32_t rows, Numbers set) {
+    const uint32_t round = std::lcm(columns, rows);  // then the same places would come again: start one row further
+    numbers.clear();
+    for (uint32_t t = 0; t < columns * rows; ++t) {
+      const uint32_t column = t % 2 * columns / 2 + t % columns / 2, row = (t + t / round) % rows;
+      numbers.push_back(nearest((column + 0.5f) / columns, (row + 0.5f) / rows));
+    }
+    Check(same(numbers, set), "the grid");
+    Check(std::set(numbers.begin(), numbers.end()).size() == columns * rows, "every place once");
+  };
+  check_grid(4, 4, kGrid4x4);
+  check_grid(6, 3, kGrid6x3);
+  check_grid(6, 4, kGrid6x4);
+}
+
 void CheckRrTransitions() {
-  Check(JitterPhases(1.0f, true, 0) == 32, "RR uses at least 32 positions at native size");
-  Check(JitterPhases(0.67f, true, 0) == 32, "RR uses at least 32 positions at Quality");
-  Check(JitterPhases(0.5f, true, 0) == 32 && JitterPhases(0.33f, true, 0) == 64, "RR jitter scaling");
-  Check(JitterPhases(1.0f, false, 0) == 0 && JitterPhases(0.67f, false, 0) == 18, "SR jitter unchanged");
-  Check(JitterPhases(1.0f, true, 8) == 8, "allow the eight-position RR control in tests");
+  const auto rr_steps = [](uint32_t width, uint32_t height) {
+    const auto numbers = ChooseJitter(width, height, 3840, 2160, 6, true, true);
+    for (size_t i = 0; i < numbers.size(); ++i) Check(numbers[i] == i + 1, "RR uses the game's series from its start");
+    return numbers.size();
+  };
+  Check(rr_steps(3840, 2160) == 32, "RR uses 32 positions at native size");
+  Check(rr_steps(2560, 1440) == 32, "RR uses at least 32 at Quality");
+  Check(rr_steps(1920, 1080) == 32, "RR uses 32 at 50%");
+  Check(rr_steps(1268, 712) == 64, "RR uses 64 at a third");
   Check(GuideExtent(2560, 1440) != GuideExtent(1440, 2560), "guide dimensions include both axes");
   Check(FoliageStrength(1.0f, 0) == 1.0f && FoliageStrength(0.75f, 6) == 0.75f, "RR F accepts the hint");
   Check(FoliageStrength(1.0f, 5) == 0 && FoliageStrength(1.0f, 4) == 0, "skip hints on older models");
@@ -843,30 +952,12 @@ void CheckGpuWrappers(const std::wstring& sdk_dir) {
 
 // The water reflections' depth pass on a synthetic depth buffer, with the D3D12 debug layer when it is installed.
 void CheckWaterSsr() {
-  Microsoft::WRL::ComPtr<ID3D12Debug> debug;
-  const bool validated = SUCCEEDED(D3D12GetDebugInterface(IID_PPV_ARGS(&debug)));
-  if (validated) debug->EnableDebugLayer();
-  Microsoft::WRL::ComPtr<IDXGIFactory6> factory;
-  Microsoft::WRL::ComPtr<IDXGIAdapter1> adapter;
-  Microsoft::WRL::ComPtr<ID3D12Device> device;
-  Check(SUCCEEDED(CreateDXGIFactory2(0, IID_PPV_ARGS(&factory))), "create DXGI factory");
-  Check(SUCCEEDED(factory->EnumAdapterByGpuPreference(0, DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE,
-                                                     IID_PPV_ARGS(&adapter))), "select GPU");
-  Check(SUCCEEDED(D3D12CreateDevice(adapter.Get(), D3D_FEATURE_LEVEL_12_0, IID_PPV_ARGS(&device))), "create D3D12 device");
-  Microsoft::WRL::ComPtr<ID3D12CommandQueue> queue;
-  Microsoft::WRL::ComPtr<ID3D12CommandAllocator> allocator;
-  Microsoft::WRL::ComPtr<ID3D12GraphicsCommandList> list;
-  Microsoft::WRL::ComPtr<ID3D12Fence> fence;
-  const D3D12_COMMAND_QUEUE_DESC queue_desc = {};
-  Check(SUCCEEDED(device->CreateCommandQueue(&queue_desc, IID_PPV_ARGS(&queue))), "create queue");
-  Check(SUCCEEDED(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&allocator))), "create allocator");
-  Check(SUCCEEDED(device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, allocator.Get(), nullptr,
-                                           IID_PPV_ARGS(&list))), "create list");
-  Check(SUCCEEDED(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence))), "create fence");
-
+  GpuTest gpu;
+  ID3D12Device* const device = gpu.device.Get();
+  ID3D12GraphicsCommandList* const list = gpu.Begin();
   erdlss::WaterSsr ssr;
   using Target = erdlss::WaterSsr::Target;
-  Check(ssr.Init(device.Get()), ssr.status().c_str());
+  Check(ssr.Init(device), ssr.status().c_str());
   Check(!ssr.Prepare(1920, 1080, 1.0f, 1.0f, 1), "a whole share needs no textures");
   Check(ssr.Prepare(1920, 1080, 0.5f, 0.5f, 1) && ssr.width() == 3840 && ssr.height() == 2160 &&
             ssr.share_width() == 1920.0f && ssr.share_height() == 1080.0f,
@@ -910,15 +1001,15 @@ void CheckWaterSsr() {
   D3D12_RESOURCE_BARRIER barrier = erdlss::Transition(depth.Get(), D3D12_RESOURCE_STATE_DEPTH_WRITE, kRead);
   list->ResourceBarrier(1, &barrier);
   const float depth_param[2] = {-5.00679e-06f, 19.9731f};  // g_vDepthComputeParam .x and .z from the 67% capture
-  Check(ssr.ConvertDepth(list.Get(), depth.Get(), depth_param), "run the depth pass");
+  Check(ssr.ConvertDepth(list, depth.Get(), depth_param), "run the depth pass");
   // The other entry points' transitions, for the debug layer.
-  ssr.BeginWater(list.Get(), 0, 1);
-  ssr.EndWater(list.Get());
-  Check(!ssr.BeginChain(list.Get(), Target::kBlur, 0), "the blur texture has no top mip");
+  ssr.BeginWater(list, 0, 1);
+  ssr.EndWater(list);
+  Check(!ssr.BeginChain(list, Target::kBlur, 0), "the blur texture has no top mip");
   for (uint32_t mip = 1; mip < erdlss::WaterSsr::kMips; ++mip)
     for (const Target target : {Target::kReflection, Target::kBlur}) {
-      Check(ssr.BeginChain(list.Get(), target, mip), "begin a mip draw");
-      ssr.EndChain(list.Get(), target, mip);
+      Check(ssr.BeginChain(list, target, mip), "begin a mip draw");
+      ssr.EndChain(list, target, mip);
     }
 
   // Read back the linear depth and the depth plane.
@@ -935,7 +1026,7 @@ void CheckWaterSsr() {
   for (Readback& r : reads) {
     const D3D12_RESOURCE_DESC td = r.texture->GetDesc();
     device->GetCopyableFootprints(&td, 0, 1, 0, &r.footprint, nullptr, nullptr, &r.bytes);
-    r.buffer.Attach(erdlss::CreateBuffer(device.Get(), r.bytes, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST));
+    r.buffer.Attach(erdlss::CreateBuffer(device, r.bytes, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST));
     Check(r.buffer != nullptr, "create a readback buffer");
     barrier = erdlss::Transition(r.texture, r.state, D3D12_RESOURCE_STATE_COPY_SOURCE);
     list->ResourceBarrier(1, &barrier);
@@ -947,14 +1038,7 @@ void CheckWaterSsr() {
     barrier = erdlss::Transition(r.texture, D3D12_RESOURCE_STATE_COPY_SOURCE, r.state);
     list->ResourceBarrier(1, &barrier);
   }
-  Check(SUCCEEDED(list->Close()), "close the depth pass list");
-  ID3D12CommandList* lists[] = {list.Get()};
-  queue->ExecuteCommandLists(1, lists);
-  Check(SUCCEEDED(queue->Signal(fence.Get(), 1)), "signal the depth pass");
-  HANDLE event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
-  Check(event != nullptr && SUCCEEDED(fence->SetEventOnCompletion(1, event)) &&
-            WaitForSingleObject(event, 10000) == WAIT_OBJECT_0, "wait for the depth pass");
-  CloseHandle(event);
+  gpu.Finish("run the depth pass");
 
   const auto texel = [](const Readback& r, uint32_t x, uint32_t y) {
     void* data = nullptr;
@@ -990,99 +1074,165 @@ void CheckWaterSsr() {
         "the share must hold the scene and the border the far plane");
   Check(close(texel(lin, 1931, 500), linear(0.0f), 1e-6f), "the border's linear depth must be the far plane's");
 
-  if (validated) {
-    Microsoft::WRL::ComPtr<ID3D12InfoQueue> info;
-    if (SUCCEEDED(device.As(&info))) {
-      uint64_t errors = 0;
-      for (UINT64 i = 0, n = info->GetNumStoredMessages(); i < n; ++i) {
-        SIZE_T size = 0;
-        info->GetMessage(i, nullptr, &size);
-        std::vector<uint8_t> buffer(size);
-        auto* const message = reinterpret_cast<D3D12_MESSAGE*>(buffer.data());
-        if (FAILED(info->GetMessage(i, message, &size)) || message->Severity > D3D12_MESSAGE_SEVERITY_ERROR) continue;
-        std::fprintf(stderr, "D3D12: %s\n", message->pDescription);
-        ++errors;
-      }
-      Check(errors == 0, "the D3D12 debug layer must report no errors");
-    }
-  }
-  std::printf("water reflections checked (D3D12 debug layer %s)\n", validated ? "on" : "not installed");
+  gpu.CheckDebugLayer();
+  std::printf("water reflections checked (D3D12 debug layer %s)\n", gpu.validated ? "on" : "not installed");
   ssr.Shutdown();
 }
 
-// A D3D12 device with the debug layer when it is installed, a direct queue and one list for the GPU checks below.
-struct GpuTest {
-  bool validated = false;
-  Microsoft::WRL::ComPtr<ID3D12Device> device;
-  Microsoft::WRL::ComPtr<ID3D12CommandQueue> queue;
-  Microsoft::WRL::ComPtr<ID3D12CommandAllocator> allocator;
-  Microsoft::WRL::ComPtr<ID3D12GraphicsCommandList> list;
-  Microsoft::WRL::ComPtr<ID3D12Fence> fence;
-  HANDLE event = nullptr;
-  uint64_t fence_value = 0;
-
-  GpuTest() {
-    Microsoft::WRL::ComPtr<ID3D12Debug> debug;
-    validated = SUCCEEDED(D3D12GetDebugInterface(IID_PPV_ARGS(&debug)));
-    if (validated) debug->EnableDebugLayer();
-    Microsoft::WRL::ComPtr<IDXGIFactory6> factory;
-    Microsoft::WRL::ComPtr<IDXGIAdapter1> adapter;
-    Check(SUCCEEDED(CreateDXGIFactory2(0, IID_PPV_ARGS(&factory))), "create DXGI factory");
-    Check(SUCCEEDED(factory->EnumAdapterByGpuPreference(0, DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE,
-                                                       IID_PPV_ARGS(&adapter))), "select GPU");
-    Check(SUCCEEDED(D3D12CreateDevice(adapter.Get(), D3D_FEATURE_LEVEL_12_0, IID_PPV_ARGS(&device))),
-          "create D3D12 device");
-    const D3D12_COMMAND_QUEUE_DESC queue_desc = {};
-    Check(SUCCEEDED(device->CreateCommandQueue(&queue_desc, IID_PPV_ARGS(&queue))), "create queue");
-    Check(SUCCEEDED(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&allocator))),
-          "create allocator");
-    Check(SUCCEEDED(device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, allocator.Get(), nullptr,
-                                             IID_PPV_ARGS(&list))), "create list");
-    Check(SUCCEEDED(list->Close()), "close the new list");
-    Check(SUCCEEDED(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence))), "create fence");
-    event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
-    Check(event != nullptr, "create completion event");
-  }
-  ~GpuTest() {
-    if (event != nullptr) CloseHandle(event);
-  }
-
-  ID3D12GraphicsCommandList* Begin() {
-    Check(SUCCEEDED(allocator->Reset()) && SUCCEEDED(list->Reset(allocator.Get(), nullptr)), "reset the list");
-    return list.Get();
-  }
-  // Closes and executes the list, then waits until the GPU is done with everything on the queue.
-  void Finish(const char* what) {
-    Check(SUCCEEDED(list->Close()), "close the list");
-    ID3D12CommandList* lists[] = {list.Get()};
-    queue->ExecuteCommandLists(1, lists);
-    Wait(what);
-  }
-  // Waits until the GPU is done with everything on the queue.
-  void Wait(const char* what) {
-    ++fence_value;
-    Check(SUCCEEDED(queue->Signal(fence.Get(), fence_value)) &&
-              SUCCEEDED(fence->SetEventOnCompletion(fence_value, event)) &&
-              WaitForSingleObject(event, 10000) == WAIT_OBJECT_0,
-          what);
-  }
-  void CheckDebugLayer() {
-    if (!validated) return;
-    Microsoft::WRL::ComPtr<ID3D12InfoQueue> info;
-    if (FAILED(device.As(&info))) return;
-    uint64_t errors = 0;
-    for (UINT64 i = 0, n = info->GetNumStoredMessages(); i < n; ++i) {
-      SIZE_T size = 0;
-      info->GetMessage(i, nullptr, &size);
-      std::vector<uint8_t> buffer(size);
-      auto* const message = reinterpret_cast<D3D12_MESSAGE*>(buffer.data());
-      if (FAILED(info->GetMessage(i, message, &size)) || message->Severity > D3D12_MESSAGE_SEVERITY_ERROR) continue;
-      std::fprintf(stderr, "D3D12: %s\n", message->pDescription);
-      ++errors;
+// The fade pattern on the GPU: read and checked before it is touched, new for every frame, all 64 levels in each frame and in
+// each texel over 64 frames, the game's own again when it should not move, and any other texture left alone.
+void CheckFadePattern() {
+  using erdlss::FadePattern;
+  using Pattern = FadePattern::Pattern;
+  const auto whole = [](Pattern p) {
+    std::sort(p.begin(), p.end());
+    for (uint32_t i = 0; i < p.size(); ++i)
+      if (p[i] != i * 255 / 63) return false;
+    return true;
+  };
+  Check(whole(FadePattern::kGame), "the game's pattern has every level once");
+  constexpr std::array<uint8_t, 8> kRead = {255, 191, 29, 94, 247, 183, 21, 85};  // the other texture's first row, read in the game
+  Check(std::equal(kRead.begin(), kRead.end(), FadePattern::kInverse.begin()), "and the inverse is what the game has");
+  // Per frame, and for one texel over two rounds of the jitter, the thresholds lie evenly over the range.
+  const auto even = [](std::vector<uint8_t> values) {
+    std::sort(values.begin(), values.end());
+    values.erase(std::unique(values.begin(), values.end()), values.end());
+    if (values.size() < 12) return false;
+    const uint32_t gap = (256 + static_cast<uint32_t>(values.size()) - 1) / static_cast<uint32_t>(values.size());
+    uint32_t last = values.back() - 256u;
+    for (const uint8_t v : values) {
+      if (v - last > gap || v - last < 256 / values.size()) return false;
+      last = v;
     }
-    Check(errors == 0, "the D3D12 debug layer must report no errors");
+    return true;
+  };
+  for (const uint32_t steps : {8u, 12u, 16u, 18u, 24u, 32u, 64u}) {
+    std::vector<std::vector<uint8_t>> over_time(FadePattern::kTexels);
+    for (uint32_t n = 0; n < 2 * steps; ++n) {
+      const Pattern p = FadePattern::Moved(n, steps);
+      Check(even({p.begin(), p.end()}) && p == FadePattern::Moved(n + 2 * steps, steps), "every frame has all levels");
+      for (uint32_t i = 0; i < p.size(); ++i) over_time[i].push_back(p[i]);
+    }
+    Check(std::all_of(over_time.begin(), over_time.end(), even), "every texel goes evenly through the range");
   }
-};
+
+  GpuTest gpu(true);
+  Microsoft::WRL::ComPtr<ID3D12Resource> upload, readback;
+  upload.Attach(erdlss::CreateBuffer(gpu.device.Get(), 2048, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ));
+  readback.Attach(erdlss::CreateBuffer(gpu.device.Get(), 2048, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST));
+  Check(upload != nullptr && readback != nullptr, "create the pattern's buffers");
+  // The texture as the game keeps it: in the common state between its command lists.
+  const auto copy = [&](ID3D12Resource* texture, bool in) {
+    D3D12_TEXTURE_COPY_LOCATION own = {texture, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {}}, buffer = {};
+    buffer.pResource = in ? upload.Get() : readback.Get();
+    buffer.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+    buffer.PlacedFootprint.Footprint = {DXGI_FORMAT_A8_UNORM, 8, 8, 1, 256};
+    ID3D12GraphicsCommandList* const list = gpu.Begin();
+    const D3D12_RESOURCE_STATES state = in ? D3D12_RESOURCE_STATE_COPY_DEST : D3D12_RESOURCE_STATE_COPY_SOURCE;
+    D3D12_RESOURCE_BARRIER barrier = erdlss::Transition(texture, D3D12_RESOURCE_STATE_COMMON, state);
+    list->ResourceBarrier(1, &barrier);
+    list->CopyTextureRegion(in ? &own : &buffer, 0, 0, 0, in ? &buffer : &own, nullptr);
+    barrier = erdlss::Transition(texture, state, D3D12_RESOURCE_STATE_COMMON);
+    list->ResourceBarrier(1, &barrier);
+    gpu.Finish("copy the pattern");
+  };
+  const auto make = [&](uint32_t side, const Pattern& content) {
+    D3D12_HEAP_PROPERTIES heap = {};
+    heap.Type = D3D12_HEAP_TYPE_DEFAULT;
+    D3D12_RESOURCE_DESC desc = {};
+    desc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+    desc.Width = desc.Height = side, desc.DepthOrArraySize = desc.MipLevels = 1;
+    desc.Format = DXGI_FORMAT_A8_UNORM;
+    desc.SampleDesc.Count = 1;
+    Microsoft::WRL::ComPtr<ID3D12Resource> texture;
+    Check(SUCCEEDED(gpu.device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COMMON, nullptr,
+                                                        IID_PPV_ARGS(&texture))), "create a pattern texture");
+    uint8_t* rows = nullptr;
+    Check(SUCCEEDED(upload->Map(0, nullptr, reinterpret_cast<void**>(&rows))), "map the pattern's upload buffer");
+    for (uint32_t y = 0; y < 8; ++y) std::memcpy(rows + y * 256, content.data() + y * 8, 8);
+    upload->Unmap(0, nullptr);
+    copy(texture.Get(), true);
+    return texture;
+  };
+  const auto read = [&](ID3D12Resource* texture) {
+    copy(texture, false);
+    Pattern p;
+    uint8_t* rows = nullptr;
+    Check(SUCCEEDED(readback->Map(0, nullptr, reinterpret_cast<void**>(&rows))), "map the pattern's readback buffer");
+    for (uint32_t y = 0; y < 8; ++y) std::memcpy(p.data() + y * 8, rows + y * 256, 8);
+    readback->Unmap(0, nullptr);
+    return p;
+  };
+
+  erdlss::PreLists pre;
+  FadePattern fades;
+  // One frame: two lists whose draws read the pattern from `bound`, then the one with the TAA. Returns how often our own list
+  // ran before them.
+  const auto frame = [&](bool moving, ID3D12Resource* bound) {
+    const uint32_t steps = moving ? 12 : 0;
+    int ran = 0;
+    for (int list = 0; list < 2; ++list) {
+      if (fades.searching()) fades.Offer(bound);
+      if (!fades.Due(steps, pre.completed())) continue;
+      const auto record = [&](ID3D12GraphicsCommandList* cmd, int slot) { return fades.Record(cmd, slot, steps); };
+      fades.Submitted(pre.Run(gpu.queue.Get(), record));
+      ++ran;
+    }
+    fades.EndFrame();
+    gpu.Wait("run a frame");
+    return ran;
+  };
+  const auto holds = [&](ID3D12Resource* texture, const Pattern& pattern) { return read(texture) == pattern; };
+  const auto large = make(16, FadePattern::kGame), own = make(8, FadePattern::kGame), inverse = make(8, FadePattern::kInverse);
+  Check(fades.searching() && frame(true, nullptr) == 0 && frame(true, large.Get()) == 0, "another size is not the pattern");
+  Check(frame(false, inverse.Get()) == 0 && frame(false, own.Get()) == 0, "without DLSS nothing is read or written");
+  Check(frame(true, inverse.Get()) == 1 && holds(own.Get(), FadePattern::kGame), "the first texture is read back");
+  Check(frame(true, inverse.Get()) == 1 && holds(inverse.Get(), FadePattern::Moved(0, 12)) && fades.searching(),
+        "and moves from the next frame on, while the other one is looked for");
+  Check(frame(true, inverse.Get()) == 1 && frame(true, own.Get()) == 1 && holds(own.Get(), FadePattern::kGame),
+        "that one is read back first, too");
+  uint64_t n = 3;  // patterns written so far
+  for (; n < 100; ++n) {
+    const Pattern moved = FadePattern::Moved(n, 12);
+    Check(frame(true, n % 2 != 0 ? own.Get() : inverse.Get()) == 1 && holds(own.Get(), moved) && holds(inverse.Get(), moved),
+          "one new pattern per frame, the same in both textures and for all lists");
+  }
+  Check(!fades.searching(), "both textures are known");
+  Check(frame(false, own.Get()) == 1 && holds(own.Get(), FadePattern::kGame) && holds(inverse.Get(), FadePattern::kInverse) &&
+            frame(false, inverse.Get()) == 0, "DLSS off: the game's own two, once");
+  ++n;
+  fades.Forget(large.Get());
+  Check(!fades.searching(), "another texture's end changes nothing");
+  fades.Forget(own.Get());
+  const auto other = make(8, FadePattern::Moved(1, 16));
+  Check(fades.searching() && frame(true, other.Get()) == 1 && holds(inverse.Get(), FadePattern::Moved(n++, 12)),
+        "a destroyed texture is looked for again while the other one moves");
+  Check(frame(true, other.Get()) == 1 && holds(other.Get(), FadePattern::Moved(1, 16)) && fades.searching(),
+        "a texture that holds something else stays as it is, and the search goes on");
+  ++n;
+  // Filled later, as while the game still loads it.
+  const auto late = make(8, FadePattern::kGame);
+  gpu.Begin();
+  D3D12_RESOURCE_BARRIER states[] = {
+      erdlss::Transition(late.Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE),
+      erdlss::Transition(other.Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST)};
+  gpu.list->ResourceBarrier(2, states);
+  gpu.list->CopyResource(other.Get(), late.Get());
+  for (auto& b : states) std::swap(b.Transition.StateBefore, b.Transition.StateAfter);
+  gpu.list->ResourceBarrier(2, states);
+  gpu.Finish("fill the texture");
+  frame(true, other.Get());
+  Check(fades.searching() && holds(other.Get(), FadePattern::kGame), "it is not read again at once");
+  for (int wait = 0; wait < 300; ++wait) frame(true, other.Get());
+  Check(!fades.searching() && holds(other.Get(), read(inverse.Get())), "but later, and then it moves with the other one");
+  fades.Forget(other.Get());
+  fades.Forget(inverse.Get());
+  Check(fades.searching() && frame(true, nullptr) == 0, "nothing to do without the textures");
+  gpu.CheckDebugLayer();
+  std::printf("fade pattern checked (D3D12 debug layer %s)\n", gpu.validated ? "on" : "not installed");
+  fades.Shutdown();
+  pre.Shutdown();
+}
 
 // The NPC previous poses on the GPU (skin_motion.hlsl). 16 characters of one model share a bone window and stand still
 // 1.5 m apart, each drawn as two mesh parts in a shuffled order, while the bone pool lists them in a new order every
@@ -1376,6 +1526,7 @@ int wmain(int argc, wchar_t** argv) {
     CheckModelSelection();
     CheckRestBlur();
     CheckWeatherParticles();
+    CheckJitterSets();
     CheckRrTransitions();
     CheckRayBindings();
     CheckRayTableAddresses();
@@ -1388,12 +1539,13 @@ int wmain(int argc, wchar_t** argv) {
     else if (argc == 3 && std::wstring_view(argv[1]) == L"--light") CheckLightWatch(fs::absolute(argv[2]));
     else if (argc == 3 && std::wstring_view(argv[1]) == L"--report") CheckProblemReport(fs::absolute(argv[2]));
     else if (argc == 2 && std::wstring_view(argv[1]) == L"--water") CheckWaterSsr();
+    else if (argc == 2 && std::wstring_view(argv[1]) == L"--fades") CheckFadePattern();
     else if (argc == 2 && std::wstring_view(argv[1]) == L"--npc") CheckSkinMotion();
     else if (argc == 2 && std::wstring_view(argv[1]) == L"--trees") CheckTreeWind();
     else if (argc == 3 && std::wstring_view(argv[1]) == L"--exe") CheckGameExe(fs::absolute(argv[2]).wstring());
     else if (argc != 1)
       throw std::runtime_error(
-          "usage: erdlss_regressions [--gpu <SDK DLL directory> | --light <file> | --report <folder> | --water | --npc | --trees | --exe <eldenring.exe>]");
+          "usage: erdlss_regressions [--gpu <SDK DLL directory> | --light <file> | --report <folder> | --water | --fades | --npc | --trees | --exe <eldenring.exe>]");
     std::printf("PASS: %d regression checks\n", checks);
     return 0;
   } catch (const std::exception& error) {

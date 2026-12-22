@@ -20,9 +20,11 @@ class PreLists {
   static constexpr int kLists = 16;
 
   // Records `record(list, slot)` into one of the lists and executes it on `queue` (a direct queue). `slot` is the
-  // list's index (0 to kLists - 1): scratch space per slot stays the recording's until the GPU is done with it. False
-  // when no list could be had or `record` returned false; nothing is executed then. Creates the lists on first use.
-  bool Run(ID3D12CommandQueue* queue, const std::function<bool(ID3D12GraphicsCommandList*, int)>& record);
+  // list's index (0 to kLists - 1): scratch space per slot stays the recording's until the GPU is done with it. Returns the
+  // recording's number, or 0 when no list could be had or `record` returned false; nothing is executed then. Creates the
+  // lists on first use.
+  uint64_t Run(ID3D12CommandQueue* queue, const std::function<bool(ID3D12GraphicsCommandList*, int)>& record);
+  uint64_t completed();  // the number of the last recording the GPU has finished
   void Shutdown();  // the GPU must be idle
 
   uint64_t submissions() const { return submissions_.load(); }

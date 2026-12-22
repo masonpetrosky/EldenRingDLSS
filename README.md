@@ -67,8 +67,15 @@ bushes and 0.3-0.4 ms for characters at 4K and 50% (`-Round mvcost`), and about 
   Balanced, 0.67 = Quality). Everything after the TAA was queued by the engine at the render size; the add-on
   corrects those passes per draw (viewports, scissors, resolution constants), stretches the render-size inputs they
   read, and decides at submission time (with GPU predicates) for command lists that land on either side of the TAA.
-- **Correct jitter** with at least 32 positions during Ray Reconstruction and a longer cycle while upscaling, taken from the TAA
-  filter's own counter (the scene constants are sometimes a frame stale, which presets M and L show as judder).
+- **Camera jitter that suits the DLSS model** (`EvenJitter=1`): while upscaling, the camera goes through 12 to 24 evenly spread
+  positions, about as many as the running model remembers. In a longer cycle distant grass and ground shimmer in step with it,
+  most with M and L, usually NVIDIA's choice at 50% and 33% ([details](docs/recon.md#the-order-of-the-jitter-changed-in-046)). Ray
+  Reconstruction gets the 32 or more it asks for. DLSS is told the position from the TAA filter's own counter (the scene
+  constants are sometimes a frame stale, which presets M and L show as judder).
+- **Smooth fading** (`SmoothFades=1`): the game fades trees close to the camera, far trees and distant grass by leaving out
+  pixels in a fixed pattern, which DLSS shows as a screen door, combs and slanted lines. The add-on moves the pattern every
+  frame, and DLSS averages it to half-transparent, with Super Resolution and Ray Reconstruction
+  ([details](docs/recon.md#fading-by-pattern-changed-in-046)).
 - **Water reflections at the native size while upscaling** (`WaterReflections=1`, also in the overlay): the game
   traces the water's screen-space reflections at half the render size, so at 50% they had a quarter of the native
   detail and sparkled. The add-on runs the reflection chain in larger textures of its own, so the water reflects at
@@ -156,6 +163,7 @@ build/erdlss_regressions.exe --gpu third_party/dlss/bin/rel
 build/erdlss_regressions.exe --npc     # NPC previous poses on the GPU: 16 characters, shuffled draws and bone pool
 build/erdlss_regressions.exe --trees   # tree wind patches for 24 trees regrouped every frame
 build/erdlss_regressions.exe --water   # native water reflections with the D3D12 debug layer
+build/erdlss_regressions.exe --fades   # the moving fade pattern: found, written, put back
 ```
 
 After a game update, this checks the version-specific lookups (see Limitations) against the game's executable
@@ -200,7 +208,7 @@ documents each key.
 | `Preset` | -1 | Super Resolution only. -1 = Auto, 0 = NVIDIA default, 5 = legacy E, 10 = J, 11 = K, 12 = L, 13 = M. Existing 0 settings keep their meaning. |
 | `RayReconstructionPreset` | 0 | RR only. 0 = NVIDIA default (F on 310.9.16), 4 = D, 5 = E, 6 = F. |
 | `FrameGenerationUI` | 1 | Request UI recomposition while Frame Generation is active. This does not enable Frame Generation. |
-| `RenderScale` | 1.0 | Render size per axis. Use 0.50, 0.58, 0.67 or a custom value like 0.85. Above 0.67, Quality keeps the requested input size up to native DLAA. Restart to match the texture mip bias. |
+| `RenderScale` | 1.0 | Render size per axis. Use 0.50, 0.58, 0.67 (exactly two thirds since 0.4.6) or a custom value like 0.85. Above 0.67, Quality keeps the requested input size up to native DLAA. Restart to match the texture mip bias. |
 | `GameExposure` | 1 | Give DLSS the game's exposure instead of DLSS's auto-exposure. |
 | `GameSharpening` | 0 | Run the game's TAA sharpening on the DLSS output (`SharpenStrength`). |
 | `MipBias` | -1.0 | Texture LOD bias for DLAA; log2(RenderScale) is added when upscaling. Needs a restart. |
@@ -212,6 +220,8 @@ documents each key.
 | `NpcMotion` | 0 | Motion vectors for enemies, NPCs and animals. |
 | `ObjectBlur` | 0 | With the game's Motion Blur on, blur only moving objects, not camera turns. |
 | `LightZoneFix` | 1 | Work around the game's light that drops out for a few frames after loading (0 leaves those draws to the game). Since 0.4.5. |
+| `SmoothFades` | 1 | Move the game's fade pattern every frame, so things that fade look half-transparent under DLSS instead of dotted (0 leaves the game's pattern). Since 0.4.6. |
+| `EvenJitter` | 1 | While upscaling, few and evenly spread camera positions chosen for the DLSS model (0 = the longer series used before). Ray Reconstruction always gets the longer one. Since 0.4.6. |
 | `Reflex` | 0 | NVIDIA Reflex low-latency mode (experimental). |
 | `FrameGeneration` | 0 | DLSS Frame Generation (experimental): 0 off, 2 to 6 frames shown per rendered frame (3 and up on RTX 50), -1 dynamic. Switching it on from 0 takes a restart. |
 | `AllowProtonFG` | 0 | Wine/Proton testing only. First confirm DLSS works without frame generation. To try 2x, set this to 1 and `FrameGeneration=2`, then restart. Restore both to 0 if startup fails. GPU, driver and signature checks still apply. Untested on Linux. |
@@ -241,7 +251,7 @@ records extra passes with native D3D12, and watches ray tracing calls (`dispatch
 
 Source layout: `src/addon.cpp` (events, pass recognition, DLSS at the TAA, post-processing corrections, ray tracing
 hooks, remote control), `src/dlss.*` (NGX wrapper, SR and RR), `src/render_scale.*` (the engine's resolution scale),
-`src/taa_jitter.*` (jitter cycle and counter), `src/stretch.*`, `src/rr_guides.*`, `src/ao_upscale.*` (native passes),
+`src/taa_jitter.*` (jitter positions and counter), `src/fade_pattern.hpp` (the moving fade pattern), `src/stretch.*`, `src/rr_guides.*`, `src/ao_upscale.*` (native passes),
 `src/wind*.*`, `src/tree_*` (vegetation motion vectors), `src/skin_motion.*` (enemy and NPC motion vectors),
 `src/frame_generation.*` (Streamline and DLSS Frame Generation), `src/descriptors.*` (descriptor tracking).
 
@@ -263,7 +273,8 @@ hooks, remote control), `src/dlss.*` (NGX wrapper, SR and RR), `src/render_scale
 - `tools/rdc_*.py`: RenderDoc 1.46 scripts (run with `qrenderdoc.exe --python`) to list passes, constants, bindings,
   ray tracing calls and readers of a resource in a capture.
 - `tools/ghidra/`: headless Ghidra queries (decompile, cross references) against an analyzed `eldenring.exe`.
-- [`tools/dlss_bench/`](tools/dlss_bench/README.md) times DLSS SR and RR outside the game and checks NGX preset selection.
+- [`tools/dlss_bench/`](tools/dlss_bench/README.md) times DLSS SR and RR outside the game, checks NGX preset selection, and
+  replays frames of the game through DLSS to compare jitter positions.
 - `tools/fg_smoke/`: frame generation outside the game: a window with a turning camera and a HUD box, with Streamline
   set up exactly like the add-on's and DLSS beside it.
 

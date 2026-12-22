@@ -1,8 +1,8 @@
 # Elden Ring DLSS player support
 
-## Updating to 0.4.5
+## Updating to 0.4.6
 
-From 0.4.3 or 0.4.4, close the game, back up your profile and replace only `EldenRingDLSS.addon64`. The NVIDIA
+From 0.4.3, 0.4.4 or 0.4.5, close the game, back up your profile and replace only `EldenRingDLSS.addon64`. The NVIDIA
 files and ReShade 6.9.1 stay the same. The rest of this section is for older versions.
 
 Use [ReShade 6.9.1 with full add-on support](https://reshade.me/). Avoid 6.9.0.
@@ -33,7 +33,7 @@ older add-on, Ray Reconstruction could run while custom rays were missing.
 | Strong moving shadows or fine foliage that crawls | Compare the same view with Frame Generation off. Try 67% or 100% with preset K. Restart after setting the scale so the texture mip bias matches it. Lighting, wind and camera motion all matter. |
 | Brief dark flashes while moving at high frame rates | Try `FrameGeneration=0` and restart. Try the normal 60 FPS cap separately. Please report whether this happens with ray tracing off, and whether changing scale after launch matters. A [problem report](#problem-reports) helps most. Still under investigation. |
 | Lighting that flips between two looks, or drops out | Update to 0.4.5 and keep `LightZoneFix=1`. The game itself can draw the light around you black or too dark for a few frames, mostly in the first seconds after loading, and 0.4.5 works around that. We don't know that every report has this cause. If it still happens, save a [problem report](#problem-reports) right after a flip and say whether it stops with Frame Generation off after a restart. |
-| At 50%, soft shadow edges on grass shimmer, or far trees show a fine pattern of lines | Known and not fixed yet. Both are weaker at 67%, and the lines are gone at 100%. Restart after setting the scale. Preset K, tree wind off or softer textures did not help. |
+| At 50% or 33%, distant grass and ground shimmer about three times a second. Or far trees, and trees close to the camera, show dots, combs or slanted lines | Fixed in 0.4.6. Restart after setting the scale. If you still see it, set `EvenJitter=0` (shimmer) or `SmoothFades=0` (dots and lines) in the INI, restart and tell us whether that changes it. With ray tracing on, the noise of its shadows still makes some grass flicker at 50%. |
 | HDR looks grey or washed out | Compare the same view offline without ReShade. On our test PC, game 1.17.2 looked the same with no mods loaded, so the add-on may not be the cause. Report your GPU, driver, Windows HDR setting and whether it differs. |
 | Freeze on a resolution switch with Frame Generation | Select the final resolution with Frame Generation off, restart, then try fixed 2x before Dynamic. If startup fails, set `FrameGeneration=0` in the INI with the game closed. DSR and DLDSR on laptops still need confirmation. |
 

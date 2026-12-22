@@ -14,7 +14,7 @@ namespace dlss_models {
 
 constexpr int kAuto = -1;  // SR only. Zero remains NVIDIA's unmodified default for existing INIs.
 constexpr int kSdk = 0;
-constexpr int kK = 11;
+constexpr int kK = 11, kL = 12, kM = 13;
 
 constexpr int SrSetting(int requested) {
   switch (requested) {
@@ -22,8 +22,8 @@ constexpr int SrSetting(int requested) {
     case 5:  // Existing, deprecated CNN choice. Never select it automatically.
     case 10:
     case kK:
-    case 12:
-    case 13: return requested;
+    case kL:
+    case kM: return requested;
     default: return kAuto;
   }
 }
@@ -38,7 +38,7 @@ constexpr int SrHint(int requested, bool pre_ada) {
 }
 
 constexpr const char* kSrNames[] = {"Auto (GPU and mode)", "NVIDIA default", "E (legacy CNN)", "J", "K", "L", "M"};
-constexpr int kSrChoices[] = {kAuto, kSdk, 5, 10, kK, 12, 13};
+constexpr int kSrChoices[] = {kAuto, kSdk, 5, 10, kK, kL, kM};
 constexpr int kSrCount = sizeof(kSrChoices) / sizeof(kSrChoices[0]);
 static_assert(kSrCount == sizeof(kSrNames) / sizeof(kSrNames[0]));
 constexpr const char* kRrNames[] = {"NVIDIA default", "D", "E", "F"};

@@ -51,14 +51,18 @@ struct Mode {
   float scale;
   const char* name;
   const char* preset_hint;
+  int model;  // NVIDIA's default in this DLSS version
 };
 constexpr Mode kModes[] = {
-    {NVSDK_NGX_PerfQuality_Value_DLAA, 1.0f, "DLAA", NVSDK_NGX_Parameter_DLSS_Hint_Render_Preset_DLAA},
-    {NVSDK_NGX_PerfQuality_Value_MaxQuality, 0.667f, "Quality", NVSDK_NGX_Parameter_DLSS_Hint_Render_Preset_Quality},
-    {NVSDK_NGX_PerfQuality_Value_Balanced, 0.58f, "Balanced", NVSDK_NGX_Parameter_DLSS_Hint_Render_Preset_Balanced},
-    {NVSDK_NGX_PerfQuality_Value_MaxPerf, 0.5f, "Performance", NVSDK_NGX_Parameter_DLSS_Hint_Render_Preset_Performance},
+    {NVSDK_NGX_PerfQuality_Value_DLAA, 1.0f, "DLAA", NVSDK_NGX_Parameter_DLSS_Hint_Render_Preset_DLAA, dlss_models::kK},
+    {NVSDK_NGX_PerfQuality_Value_MaxQuality, 0.667f, "Quality", NVSDK_NGX_Parameter_DLSS_Hint_Render_Preset_Quality,
+     dlss_models::kK},
+    {NVSDK_NGX_PerfQuality_Value_Balanced, 0.58f, "Balanced", NVSDK_NGX_Parameter_DLSS_Hint_Render_Preset_Balanced,
+     dlss_models::kK},
+    {NVSDK_NGX_PerfQuality_Value_MaxPerf, 0.5f, "Performance", NVSDK_NGX_Parameter_DLSS_Hint_Render_Preset_Performance,
+     dlss_models::kM},
     {NVSDK_NGX_PerfQuality_Value_UltraPerformance, 0.333f, "Ultra Performance",
-     NVSDK_NGX_Parameter_DLSS_Hint_Render_Preset_UltraPerformance},
+     NVSDK_NGX_Parameter_DLSS_Hint_Render_Preset_UltraPerformance, dlss_models::kL},
 };
 
 // UltraQuality exists in the API, but NGX 310.9 rejects it with 0xBAD00010. Use Quality for
@@ -254,14 +258,14 @@ bool Dlss::Create(ID3D12GraphicsCommandList* cmd, uint32_t width, uint32_t heigh
     std::snprintf(text, sizeof(text), "running %s (preset %d), input range %ux%u to %ux%u, output %ux%u (%s)",
                   mode.name, preset, min_w, min_h, max_w, max_h, width, height,
                   !hdr ? "after tonemapping" : auto_exposure ? "auto-exposure" : "game exposure");
-  reported_model_ = reported < 0 ? -reported : reported;
+  model_ = reported != 0 ? std::abs(reported) : model != 0 || ray_reconstruction ? model : mode.model;
   status_ = text;
   status_ += " [" + dlss_models::ModelStatus(ray_reconstruction, preset, model, reported) + "]";
   return true;
 }
 
 void Dlss::ReleaseFeature() {
-  reported_model_ = 0;
+  model_ = 0;
   preset_ = 0;
   if (feature_ != nullptr) NVSDK_NGX_D3D12_ReleaseFeature(feature_);
   feature_ = nullptr;

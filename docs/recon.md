@@ -621,7 +621,8 @@ measure, and limit it to upscaled frames.
   area's graphics parameters every frame (`0x141AD8F90`, found with a 1-second hardware write watch) unless its byte
   +0x8 is set. `src/taa_jitter.*` finds the TAA filter by its vtable (one background scan), holds its settings with
   18 phases at 67% while upscaling, and releases them otherwise. 32 phases by hand and 18 automatically both removed
-  the dots; the user confirmed in game.
+  the dots; the user confirmed in game. (Since 0.4.6 the add-on writes the counter too and brings its own positions, see
+  [The order of the jitter](#the-order-of-the-jitter-changed-in-046).)
 - Lesson: blocks found by content in memory can be transient copies (command packets, job stacks); writing to them
   is unsafe. Only write to verified persistent objects (vtable checked).
 - User check at 67%: static detail, motion, effects, menus and the map all fine. The developer DLSS DLL in the dev
@@ -1295,3 +1296,88 @@ driver 621.47.
   been tested against it.
 - **In a report** the two pictures of surrounding light drop with the finished picture while the zone's constants stay the same, and
   `tools/light_watch.py` names the surrounding light at each flip. The first flip after a load is the loading screen going away.
+
+## Fading by pattern (changed in 0.4.6)
+
+2026-12-22. Below 100% far trees showed combs and slanted lines about 4 pixels apart, and a tree that faded in front of the camera a
+screen-door pattern.
+
+- **What the game does.** It fades without blending. The pixel shader throws a pixel away where the object's strength is below the
+  texel of `g_DitherTexture` (t38, 8x8, A8_UNORM, alpha x 0.99 + 0.01) at that place of the screen. The strength is
+  `ditherFadeAlpha` in `cbInstanceData` (distant grass, trees that turn into flat pictures) or follows from the distance to the
+  camera (`FC_CameraFadeParam` in `cbMatDynParam`). The sun's shadow hands over between its cascades by the same texture
+  (`g_ScreenDitherTexture`).
+- **Two textures in turn.** The passes with colour targets read a pattern in one frame (first row 0 64 226 161 8 72 234 170) and its
+  inverse, 255 minus it, in the next. The shadow maps read a third one, always the same (0 129 32 161 8 137 40 170).
+- **Why DLSS shows it.** The jitter changes to the other half of the render pixel, sideways, in every frame, and every cycle has an
+  even number of positions. At 50% an output pixel is half a render pixel wide. So it gets its samples in every second frame, always
+  with the same one of the two textures, and keeps one threshold for good. At 100% it sees both.
+- **What the add-on does** (`SmoothFades`, `src/fade_pattern.hpp`). Before the frame's first list that reads the pattern, both
+  textures get the same new content: every threshold moves on by about 0.42 of the range, and after two rounds of the jitter it has
+  gone evenly through all of it. The textures are found by what is in them: the one bound to a draw is read back once, and only
+  those that hold one of the game's two patterns are ever written. With DLSS off they get their own content back.
+- **Measured** with `tools/dlss_bench/dlss_replay`, a half-faded picture through the real models. Flicker, the same slightly
+  blurred, and the error of the still picture, in 1/100 stops:
+
+  | Render size, model, positions | The game's pair | One of the two moving | Both moving |
+  | --- | --- | --- | --- |
+  | 33%, L, 12 | 1.67, 1.12, 28.6 | 3.67, 1.75, 24.6 | 1.77, 0.93, 16.5 |
+  | 50%, M, 12 | 1.07, 0.76, 19.3 | 2.21, 0.89, 16.7 | 1.71, 0.76, 12.4 |
+  | 50%, K, 16 | 1.37, 0.49, 42.4 | 3.77, 0.90, 33.3 | 5.23, 1.16, 13.4 |
+  | 67%, K, 18 | 1.69, 0.36, 25.2 | 3.93, 0.71, 20.0 | 5.16, 0.88, 8.7 |
+  | 100%, K, 8 | 0.53, 0.11, 18.3 | 1.36, 0.23, 19.6 | 0.95, 0.21, 4.8 |
+
+  Going through the range in one round of the jitter flickers less with K (1.90, 0.44 at 67%) but leaves an error of 14 to 20.
+- **In the game** the lines are gone at 33, 50, 58 and 67%, and a tree in front of the camera looks half-transparent with SR and with
+  RR. With SR it also flickers less (37 to 42% of its blocks against 53%), with RR as before. No cost could be measured: the GPU
+  needs 9.85 ms a frame at 50% against 9.84 without, and 11.96 against 12.02 ms at 100%.
+- **A wrong turn.** The first version moved only one texture. A list of the textures at t38 had been cut off after 60 of its 145
+  lines, so the inverse went unseen, and most of the lines disappeared anyway.
+
+## The order of the jitter (changed in 0.4.6)
+
+2026-12-22. At 50% the grass and ground 65 to 130 m away shimmered in patches, three times a second.
+
+- **Cause.** 94 frames a second through 32 positions is 2.9 Hz, and the rate follows the number of positions (18 give 5 Hz). Thin
+  detail is hit by some positions and missed by others. DLSS evens that out as far back as it remembers: M and L about 12 frames, K
+  and J 16 and more. In a longer cycle it knows only the latest part, and the picture goes up and down with the cycle. Soft
+  shadow edges looked like the cause at first, but the patches lie in fully lit ground. NVIDIA's 8 x (output / render size)^2 positions give 32 at 50% and
+  72 at 33%, where the game's DLSS runs M and L.
+- **More positions draw still detail truer**, so the number should be as high as the model can hold, and evenly spread. With the
+  real models on frames of the game, flicker, the same slightly blurred, and the error of the still picture in 1/100 stops:
+
+  | | 8 | 12 slanted | 4x4 grid | 6x4 grid | First 32 |
+  | --- | --- | --- | --- | --- | --- |
+  | 50%, M | 0.44, 0.16, 15.1 | **0.71, 0.27, 12.8** | 1.06, 0.47, 12.1 | | 2.34, 1.11, 10.6 |
+  | 50%, K | | 0.38, 0.10, 12.4 | **0.17, 0.08, 11.3** | 1.26, 0.37, 10.2 | 2.11, 0.65, 10.9 |
+
+  | | 12 slanted | 4x4 | 6x3 | 6x4 | Before |
+  | --- | --- | --- | --- | --- | --- |
+  | 33%, L | **0.60, 0.29, 18.2** | | | | 2.63, 1.40, 14.0 |
+  | 33%, K | | | | **0.47, 0.29, 15.1** | 2.31, 0.91, 13.0 |
+  | 58%, K | | | | **2.07, 0.76, 13.7** | 2.10, 0.79, 14.6 |
+  | 67%, K | | | **0.90, 0.25, 10.2** | | 0.97, 0.26, 12.1 |
+  | 77%, K | 0.75, 0.24, 17.4 | **1.32, 0.53, 14.7** | | 2.82, 1.37, 13.9 | 1.11, 0.45, 16.7 |
+- **The rule** (`ChooseJitter` in `src/addon.cpp`, bold above): 12 slanted positions for M and L at any size. For the other models a
+  6x3 grid at exactly two thirds, 6x4 below 45% and from 53% to two thirds, else 4x4. Native size keeps the game's 8. Ray
+  Reconstruction keeps the first 32 to 64 of the series, which its guide asks for.
+- **In the game**, chapel outside the Stranded Graveyard, 4K, ray tracing off. Share of pixels that visibly flicker on the ground
+  about 135 m away and on the grass about 70 m away, medians of two to four recordings:
+
+  | Render size, model | Before | 0.4.6 |
+  | --- | --- | --- |
+  | 33%, L | 16 and 38 | 0 and 7 |
+  | 50%, M (two starts) | 24 and 33, 1.5 and 21 | 0 and 4, 0 and 2 |
+  | 58%, K | 0 and 0 | 0 and 0 |
+  | 67%, K | 0 and 0 | 0 and 0 |
+  | 77%, K (windy) | 1 and 8 | 1 and 6 |
+
+- **How the camera follows.** The position is Halton(counter + 1) of the TAA filter. The add-on sets the cycle to 2048 and writes the
+  counter after every TAA (`src/taa_jitter.*`), with the numbers of the series' points nearest to the places it wants, at most 0.02
+  render pixels off. `jitterinfo` counts the frames in which the
+  scene's constants name another position: 3 of 44,000 in a run with many changes of the settings, 17 at the beginning of one start,
+  else none. DLSS is told the counter's.
+- **Two thirds.** 0.67 of 3840 gave 2572 pixels, and the samples landed in other places in every output pixel. It now means two
+  thirds: 2560, where every output pixel gets the same eight.
+- **Repeat it** with `tools/dlss_bench/jitter_cycles.py` (steps in its README). Use the game's own frames: positions tuned on a
+  smoother test picture promised more than they held.

@@ -19,9 +19,9 @@ constexpr std::string_view kFilterType = ".?AVGXAntiAliasingFilter@GXBS@@";  // 
 constexpr uint32_t kHold = 0x8;      // byte: the per-frame settings copy is skipped while set
 constexpr uint32_t kEnabled = 0x9;   // byte
 constexpr uint32_t kMode = 0xC;      // int: 4 = TAA
-constexpr uint32_t kPhases = 0x64;   // int: jitter cycle length
-constexpr uint32_t kCounter = 0x124;  // int: position in the cycle (the jitter is Halton(counter + 1) - 0.5)
 constexpr uint32_t kDoubled = 0x10;   // byte: each position held for two frames (counter / 2)
+constexpr uint32_t kPhases = 0x64;    // int: jitter cycle length
+constexpr uint32_t kCounter = 0x124;  // int: position in the cycle (the jitter is Halton(counter + 1) - 0.5)
 constexpr size_t kMaxFilters = 16;
 
 bool GuardedCopy(void* dst, const void* src, size_t size) {
@@ -44,7 +44,27 @@ size_t ScanRegion(const uint64_t* begin, size_t count, uint64_t value, uintptr_t
   return found;
 }
 
+template <typename T>
+bool Read(uintptr_t at, T* value) {
+  return GuardedCopy(value, reinterpret_cast<const void*>(at), sizeof(T));
+}
+
+template <typename T>
+void Write(uintptr_t at, T value) {
+  GuardedCopy(reinterpret_cast<void*>(at), &value, sizeof(T));
+}
+
 }  // namespace
+
+float Halton(uint32_t index, uint32_t base) {
+  float f = 1.0f, r = 0.0f;
+  while (index > 0) {
+    f /= static_cast<float>(base);
+    r += f * static_cast<float>(index % base);
+    index /= base;
+  }
+  return r;
+}
 
 TaaJitter::~TaaJitter() {
   if (search_.joinable()) search_.detach();  // never wait at process exit
@@ -100,9 +120,8 @@ bool TaaJitter::IsTaaFilter(uintptr_t filter, uintptr_t vtable) {
   uintptr_t vt = 0;
   int32_t mode = 0;
   uint8_t enabled = 0;
-  return GuardedCopy(&vt, reinterpret_cast<const void*>(filter), sizeof(vt)) && vt == vtable &&
-         GuardedCopy(&mode, reinterpret_cast<const void*>(filter + kMode), sizeof(mode)) && mode == 4 &&
-         GuardedCopy(&enabled, reinterpret_cast<const void*>(filter + kEnabled), 1) && enabled == 1;
+  return Read(filter, &vt) && vt == vtable && Read(filter + kMode, &mode) && mode == 4 &&
+         Read(filter + kEnabled, &enabled) && enabled == 1;
 }
 
 void TaaJitter::Search() {
@@ -137,39 +156,50 @@ void TaaJitter::Search() {
   searching_ = false;
 }
 
-void TaaJitter::Apply(uint32_t phases) {
+void TaaJitter::Apply(std::span<const uint32_t> numbers) {
   std::lock_guard lock(mutex_);
-  if (phases > 8) {
-    bool any = false;
-    for (const uintptr_t f : filters_) {
-      if (!IsTaaFilter(f, vtable_)) continue;
-      // The hold first, so the per-frame copy cannot put the game's cycle back in between.
-      const uint8_t hold = 1;
-      GuardedCopy(reinterpret_cast<void*>(f + kHold), &hold, 1);
-      GuardedCopy(reinterpret_cast<void*>(f + kPhases), &phases, sizeof(phases));
-      any = true;
-    }
-    held_ = held_ || any;
-    phases_ = any ? phases : 0;
-    if (!any && (vtable_ != 0 || !vtable_searched_) && !searching_.exchange(true)) {
-      // Not found yet (or gone, e.g. new render targets): search again, at most every few seconds.
-      if (search_.joinable()) search_.join();
-      search_ = std::thread([this] {
-        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
-        if (searches_ > 0) std::this_thread::sleep_for(std::chrono::seconds(3));
-        Search();
-      });
-    }
+  if (!std::ranges::equal(numbers, numbers_)) {
+    numbers_.assign(numbers.begin(), numbers.end());
+    step_ = 0;
+  }
+  if (numbers_.empty()) {
+    if (!held_) return;
+    for (const uintptr_t f : filters_)
+      if (IsTaaFilter(f, vtable_)) Write<uint8_t>(f + kHold, 0);
+    held_ = false;
+    steps_ = kGameSteps;
     return;
   }
-  if (!held_) return;
+  bool any = false;
   for (const uintptr_t f : filters_) {
     if (!IsTaaFilter(f, vtable_)) continue;
-    const uint8_t hold = 0;
-    GuardedCopy(reinterpret_cast<void*>(f + kHold), &hold, 1);
+    // The hold first, so the per-frame copy cannot put the game's cycle back in between.
+    Write<uint8_t>(f + kHold, 1);
+    Write(f + kPhases, kSeries + 1);
+    any = true;
   }
-  held_ = false;
-  phases_ = 0;
+  held_ = held_ || any;
+  if (held_) steps_ = static_cast<uint32_t>(numbers_.size());
+  if (!any && (vtable_ != 0 || !vtable_searched_) && !searching_.exchange(true)) {
+    // Not found yet (or gone, e.g. new render targets): search again, at most every few seconds.
+    if (search_.joinable()) search_.join();
+    search_ = std::thread([this] {
+      SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+      if (searches_ > 0) std::this_thread::sleep_for(std::chrono::seconds(3));
+      Search();
+    });
+  }
+}
+
+void TaaJitter::Advance() {
+  std::lock_guard lock(mutex_);
+  if (!held_) return;
+  step_ = (step_ + 1) % numbers_.size();
+  for (const uintptr_t f : filters_) {
+    uint8_t doubled = 0;
+    if (IsTaaFilter(f, vtable_) && Read(f + kDoubled, &doubled))
+      Write(f + kCounter, (numbers_[step_] - 1) << (doubled != 0 ? 1 : 0));
+  }
 }
 
 bool TaaJitter::ReadCounter(uint32_t* counter, uint32_t* phases, bool* doubled) const {
@@ -177,9 +207,8 @@ bool TaaJitter::ReadCounter(uint32_t* counter, uint32_t* phases, bool* doubled) 
   for (const uintptr_t f : filters_) {
     if (!IsTaaFilter(f, vtable_)) continue;
     uint8_t flag = 0;
-    return GuardedCopy(counter, reinterpret_cast<const void*>(f + kCounter), sizeof(*counter)) &&
-           GuardedCopy(phases, reinterpret_cast<const void*>(f + kPhases), sizeof(*phases)) &&
-           GuardedCopy(&flag, reinterpret_cast<const void*>(f + kDoubled), 1) && (*doubled = flag != 0, true);
+    return Read(f + kCounter, counter) && Read(f + kPhases, phases) && Read(f + kDoubled, &flag) &&
+           (*doubled = flag != 0, true);
   }
   return false;
 }
@@ -187,14 +216,14 @@ bool TaaJitter::ReadCounter(uint32_t* counter, uint32_t* phases, bool* doubled) 
 std::string TaaJitter::status() const {
   std::lock_guard lock(mutex_);
   if (vtable_searched_ && vtable_ == 0)
-    return "the TAA filter class is not in the game's RTTI (game version?): game jitter (8 phases)";
+    return "the TAA filter class is not in the game's RTTI (game version?): the game's 8 jitter positions";
   char vtable[48] = "";
   if (vtable_ != 0)
     std::snprintf(vtable, sizeof(vtable), " (vtable +0x%llX)",
                   static_cast<unsigned long long>(vtable_ - reinterpret_cast<uintptr_t>(GetModuleHandleW(nullptr))));
+  const std::string jitter = held_ ? std::to_string(numbers_.size()) + " jitter positions" : "the game's 8 jitter positions";
   return std::to_string(filters_.size()) + " TAA filter(s) found in " + std::to_string(searches_) + " search(es)" +
-         vtable + ", " + (held_ ? std::to_string(phases_) + " jitter phases" : std::string("game jitter (8 phases)")) +
-         (searching_ ? ", searching" : "");
+         vtable + ", " + jitter + (searching_ ? ", searching" : "");
 }
 
 }  // namespace erdlss

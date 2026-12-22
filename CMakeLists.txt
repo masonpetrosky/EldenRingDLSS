@@ -164,10 +164,13 @@ target_link_libraries(EldenRingDLSS PRIVATE reshade_utils miniz ${DLSS_SDK_DIR}/
 target_compile_definitions(EldenRingDLSS PRIVATE ERDLSS_VERSION="${PROJECT_VERSION}")
 set_target_properties(EldenRingDLSS PROPERTIES SUFFIX ".addon64")
 
-# Development tool: times DLSS outside the game (tools/dlss_bench/dlss_bench.cpp).
+# Development tools: DLSS outside the game, timed (dlss_bench) or over prepared frames (dlss_replay).
 add_executable(dlss_bench tools/dlss_bench/dlss_bench.cpp)
+add_executable(dlss_replay tools/dlss_bench/dlss_replay.cpp)
 target_include_directories(dlss_bench SYSTEM PRIVATE ${DLSS_SDK_DIR}/include)
 target_link_libraries(dlss_bench PRIVATE ${DLSS_SDK_DIR}/lib/nvsdk_ngx_s.lib d3d12 dxgi)
+target_include_directories(dlss_replay SYSTEM PRIVATE ${DLSS_SDK_DIR}/include)
+target_link_libraries(dlss_replay PRIVATE ${DLSS_SDK_DIR}/lib/nvsdk_ngx_s.lib d3d12 dxgi)
 
 # Development tool: runs frame generation outside the game in a window of its own (tools/fg_smoke/fg_smoke.cpp).
 add_executable(fg_smoke tools/fg_smoke/fg_smoke.cpp src/frame_generation.cpp src/dlss.cpp ${SHADER_DIR}/kUiAlphaCs.h)
