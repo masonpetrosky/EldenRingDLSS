@@ -4,8 +4,8 @@ https://github.com/masonpetrosky/EldenRingDLSS
 Offline only. Start the supplied me3 profile with Steam running. Keep the game offline and
 do not use this add-on with Easy Anti-Cheat or matchmaking.
 
-Upgrading from 0.4.3 or 0.4.4
------------------------------
+Upgrading from 0.4.3, 0.4.4 or 0.4.5
+------------------------------------
 Close the game, back up the working folder and replace EldenRingDLSS.addon64. The NVIDIA
 DLLs and ReShade 6.9.1 stay the same. Keep your INI files.
 

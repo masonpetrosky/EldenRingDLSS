@@ -166,6 +166,7 @@ struct __declspec(uuid("2b0f6a0e-6a47-4c2b-9d2a-5b3c6a1f9e11")) CmdData {
   bool signed_ = false;
   bool wind_coverage = false;
   bool has_taa = false;  // the TAA was recorded here
+  erdlss::JitterCheck::Frame jitter;  // and the camera offset DLSS was told for it
   bool rr_dump = false;  // copy the back buffer at the first present after this RR output is submitted
   uint64_t guide_extent = 0, rr_extent = 0;  // scene size written / consumed by this list
   uint64_t first_target = 0;  // the texture the first draw drew into (part of the signature)
@@ -1455,65 +1456,7 @@ std::span<const uint32_t> ChooseJitter(uint32_t in_width, uint32_t in_height, ui
   return kGrid4x4;
 }
 
-// The jitter in the scene constants comes from the latest scene draw, recorded in another command list, and was the
-// previous frame's in 2-3% of frames at a busy spot (a site of grace): presets M and L showed it as the whole world
-// jumping, K smoothed over it. The game computes the jitter from the TAA filter's counter, Halton(counter + 1, 2 and
-// 3) - 0.5 render pixels (0x141AD7470), and the counter has already advanced when the TAA draw is recorded, so this
-// frame's jitter is the "previous" position. CheckJitter compares the two every frame and gives DLSS the counter's
-// value (the combination that matched most often, once it matched 60 times; remote "jittersrc scene" switches back).
-std::atomic<int> g_jitter_source{1};  // remote "jittersrc scene|counter"
-std::mutex g_jitter_stats_mutex;
-uint64_t g_jitter_matches[12] = {};   // (counter offset next/current/previous, flip x, flip y) that matched
-uint64_t g_jitter_mismatches = 0, g_jitter_unread = 0;
-std::vector<std::string> g_jitter_samples;  // the first mismatches
-
-void CheckJitter(float scene_x, float scene_y, float* out_x, float* out_y) {
-  uint32_t counter = 0, phases = 0;
-  bool doubled = false;
-  if (!g_taa_jitter.ReadCounter(&counter, &phases, &doubled) || phases == 0 ||
-      phases > erdlss::TaaJitter::kSeries + 1) {
-    std::lock_guard lock(g_jitter_stats_mutex);
-    ++g_jitter_unread;
-    return;
-  }
-  const uint32_t wrap = doubled ? phases * 2 : phases;
-  float cand[12][2];
-  for (int k = 0; k < 3; ++k) {  // 0 next (counter + 1), 1 current, 2 previous (counter - 1)
-    const uint32_t c = (counter % wrap + wrap + 1 - static_cast<uint32_t>(k)) % wrap;
-    const uint32_t index = (doubled ? c >> 1 : c) + 1;
-    const float hx = erdlss::Halton(index, 2) - 0.5f, hy = erdlss::Halton(index, 3) - 0.5f;
-    for (int fx = 0; fx < 2; ++fx)
-      for (int fy = 0; fy < 2; ++fy) {
-        const int i = k * 4 + fx * 2 + fy;
-        cand[i][0] = fx ? -hx : hx;
-        cand[i][1] = fy ? -hy : hy;
-      }
-  }
-  std::lock_guard lock(g_jitter_stats_mutex);
-  int matched = -1;
-  for (int i = 0; i < 12 && matched < 0; ++i)
-    if (std::fabs(cand[i][0] - scene_x) < 0.002f && std::fabs(cand[i][1] - scene_y) < 0.002f) matched = i;
-  if (matched >= 0) {
-    ++g_jitter_matches[matched];
-  } else {
-    ++g_jitter_mismatches;
-    if (g_jitter_samples.size() < 8) {
-      char text[200];
-      std::snprintf(text, sizeof(text), "frame %llu: scene %+.4f %+.4f, counter %u of %u%s: current %+.4f %+.4f, "
-                    "previous %+.4f %+.4f", static_cast<unsigned long long>(g_frame.load()), scene_x, scene_y,
-                    counter, phases, doubled ? " (doubled)" : "", cand[4][0], cand[4][1], cand[8][0], cand[8][1]);
-      g_jitter_samples.push_back(text);
-    }
-  }
-  if (g_jitter_source.load() != 1) return;
-  // The counter's value with the combination that matched most often.
-  int best = 0;
-  for (int i = 1; i < 12; ++i)
-    if (g_jitter_matches[i] > g_jitter_matches[best]) best = i;
-  if (g_jitter_matches[best] < 60) return;
-  *out_x = (g_config.flip_jitter_x ? -1.0f : 1.0f) * cand[best][0];
-  *out_y = (g_config.flip_jitter_y ? -1.0f : 1.0f) * cand[best][1];
-}
+erdlss::JitterCheck g_jitter_check;
 
 // Upscaling: replaces the TAA draw by a copy of its input into its target (the next frame's history, and whatever
 // else reads it, gets the current image) and records the DLSS inputs for FinishUpscale. Under g_dlss_mutex.
@@ -2333,13 +2276,14 @@ bool ReplaceTaa(command_list* cmd_list, CmdData& data, const float screen[2]) {
     SetInfo(text);
   }
   if (!valid || !scene_ok || (!DlssEnabled() && !g_fg.attached())) return false;
-  // A parallel scene list can be a frame behind. Use the same corrected projection offset
-  // in render pixels for both Streamline and NGX, including while toggling DLSS.
-  const float scene_x = scene.jitter_ndc_x * 0.5f * in_width;
-  const float scene_y = -scene.jitter_ndc_y * 0.5f * in_height;
-  float jitter_x = g_config.flip_jitter_x ? -scene_x : scene_x;
-  float jitter_y = g_config.flip_jitter_y ? -scene_y : scene_y;
-  CheckJitter(scene_x, scene_y, &jitter_x, &jitter_y);
+  // Streamline and NGX get the same offset, also while DLSS is being switched.
+  erdlss::JitterOffset counter;
+  const bool counted = g_taa_jitter.ReadOffset(&counter);
+  data.jitter = g_jitter_check.Record(counted ? &counter : nullptr,
+                                      {scene.jitter_ndc_x * 0.5f * in_width, -scene.jitter_ndc_y * 0.5f * in_height},
+                                      in_width, in_height);
+  const float jitter_x = g_config.flip_jitter_x ? -data.jitter.told.x : data.jitter.told.x;
+  const float jitter_y = g_config.flip_jitter_y ? -data.jitter.told.y : data.jitter.told.y;
   NoteDumpJitter(jitter_x, jitter_y);
   g_taa_jitter.Advance();
   if (g_fg.attached()) {
@@ -4559,7 +4503,11 @@ void OnExecuteCommandList(command_queue* queue, command_list* cmd_list) {
                                           "motion vectors of its trees and characters can be wrong.");
     }
   }
-  if (data != nullptr && data->has_taa) g_fades.EndFrame();
+  if (data != nullptr && data->scene_valid) g_jitter_check.SubmitScene(data->scene.jitter_ndc_x, data->scene.jitter_ndc_y);
+  if (data != nullptr && data->has_taa) {
+    g_jitter_check.SubmitTaa(data->jitter, g_frame.load());
+    g_fades.EndFrame();
+  }
   if (g_config.render_scale >= 1.0f) return;
   if (data == nullptr || !data->signed_) return;
   std::lock_guard lock(g_kinds_mutex);
@@ -6213,6 +6161,9 @@ void ApplyRenderScale() {
       model = g_dlss.model();
     }
   }
+  static int found = 0;
+  if (g_nvidia_ready && (DlssEnabled() || g_fg.attached()) && g_taa_jitter.Find() && ++found <= 20)
+    Log(reshade::log::level::info, "Following the game's camera: " + g_taa_jitter.status() + ".");
   const bool rr = RrProcessingActive() && RayTracingActive();
   // The sizes are the last frame's: after a change of the scale the scene follows within a few frames.
   const uint32_t width = g_render_width.load(), height = g_render_height.load();
@@ -6276,6 +6227,7 @@ std::string ReportState() {
   }
   out << "Corrections after DLSS: " << g_post_fixes << " passes; " << g_edits_dropped
       << " constants dropped because their memory had gone to another pass\n";
+  out << "Camera offsets: " << g_jitter_check.status() << "; " << g_taa_jitter.status() << "\n";
   out << "Light zones: " << g_zone_draws << " draws inside a query\n";
   out << "Recorder: " << g_light_watch.Status() << (g_report_picture.failed() ? "; no brightness pictures" : "")
       << (g_report_light.failed() ? "; no pictures of the light" : "") << "\n";
@@ -6897,24 +6849,11 @@ void OnReshadePresent(effect_runtime* runtime) {
              ", ordered " + std::to_string(g_guide_submissions.matched.load()) + ", missing " +
              std::to_string(g_guide_submissions.missing.load()) + ", across present " + std::to_string(g_guide_late.load()) +
              "; " + DlssStatus();
-  } else if (command == "jitterinfo" || command == "jittersrc") {
-    // jitterinfo [reset]: how often the scene's jitter was the counter's (after resetting the counts)
-    if (command == "jittersrc" && !arg.empty()) g_jitter_source = arg == "counter" ? 1 : 0;
-    std::lock_guard lock(g_jitter_stats_mutex);
-    std::string text = std::string("source ") + (g_jitter_source.load() == 1 ? "counter" : "scene") + "; matches";
-    static const char* const kNames[12] = {"next", "next-y", "next-x", "next-xy", "cur", "cur-y",
-                                           "cur-x", "cur-xy", "prev", "prev-y", "prev-x", "prev-xy"};
-    for (int i = 0; i < 12; ++i)
-      if (g_jitter_matches[i] != 0) text += std::string(" ") + kNames[i] + "=" + std::to_string(g_jitter_matches[i]);
-    text += "; mismatches " + std::to_string(g_jitter_mismatches) + ", counter unread " +
-            std::to_string(g_jitter_unread);
-    for (const std::string& sample : g_jitter_samples) Log(reshade::log::level::info, "Jitter mismatch " + sample);
-    result = text;
-    if (command == "jitterinfo" && arg == "reset") {
-      std::fill(std::begin(g_jitter_matches), std::end(g_jitter_matches), uint64_t{0});
-      g_jitter_mismatches = g_jitter_unread = 0;
-      g_jitter_samples.clear();
-    }
+  } else if (command == "jitterinfo") {
+    // jitterinfo [reset]: how often DLSS was told the camera offset the picture was drawn with (then starts counting again)
+    result = g_jitter_check.status();
+    for (const std::string& sample : g_jitter_check.samples()) Log(reshade::log::level::info, "Wrong camera offset, " + sample);
+    if (arg == "reset") g_jitter_check.Reset();
   } else if (command == "sceneinfo") {
     result = "scene constants from other cameras rejected: " + std::to_string(g_scene_rejected.load());
   } else if (command == "prect") {
@@ -7137,6 +7076,20 @@ void OnOverlay(effect_runtime* runtime) {
         ImGui::TextUnformatted("  waiting for the game's water reflections");
     }
   }
+  const auto checkbox = [](const char* label, std::atomic<bool>& setting) {
+    bool value = setting;
+    if (!ImGui::Checkbox(label, &value)) return;
+    setting = value;
+    SaveConfig();
+  };
+  checkbox("Smooth fading", g_config.smooth_fades);
+  ImGui::SetItemTooltip("The game fades trees close to the camera, far trees and distant grass with a fixed pattern of holes, "
+                        "which DLSS shows as dots, combs and slanted lines. This moves the pattern every frame, so DLSS "
+                        "averages it and they look half-transparent.");
+  checkbox("Steady distant grass while upscaling", g_config.even_jitter);
+  ImGui::SetItemTooltip("Moves the camera through a few evenly spread positions within a pixel, about as many as the DLSS "
+                        "model remembers. Off uses the longer series from before 0.4.6, in which distant grass and ground "
+                        "shimmer, mostly at 50%% and 33%%. Ray Reconstruction always uses the longer one.");
   if (ImGui::Checkbox("Game sharpening on top of DLSS", &g_config.game_sharpening)) SaveConfig();
   ImGui::SetItemTooltip("The game's TAA sharpening filter. Off shows DLSS's output as is.");
   if (g_config.game_sharpening) {

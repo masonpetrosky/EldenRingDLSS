@@ -683,7 +683,9 @@ the latest scene constants recorded in another list, which were the previous fra
 misregistered frame as the whole world jumping; K smooths it. The jitter now comes from the TAA filter's counter
 (+0x124, already advanced when the TAA draw is recorded, so this frame's offset is Halton(counter) - 0.5), checked
 against the scene constants every frame (`jitterinfo`: "prev" matched 2266 times, other combinations are the stale
-frames). With it, M at 50% looked "perfect" at the grace; the everyday install moved to 50% with M.
+frames). With it, M at 50% looked "perfect" at the grace; the everyday install moved to 50% with M. (Until 0.4.6 the
+constants were still used in the first seconds and at 100%: "What DLSS is told" in
+[The order of the jitter](#the-order-of-the-jitter-changed-in-046).)
 
 ## Rest transition crop at Seaside Ruins (2026-12-16, fixed in 0.4.2)
 
@@ -1327,7 +1329,7 @@ screen-door pattern.
   | 67%, K, 18 | 1.69, 0.36, 25.2 | 3.93, 0.71, 20.0 | 5.16, 0.88, 8.7 |
   | 100%, K, 8 | 0.53, 0.11, 18.3 | 1.36, 0.23, 19.6 | 0.95, 0.21, 4.8 |
 
-  Going through the range in one round of the jitter flickers less with K (1.90, 0.44 at 67%) but leaves an error of 14 to 20.
+  Going through the range in one round of the jitter flickers less with K but leaves more of it standing (at 67% 1.90, 0.44, 19.8).
 - **In the game** the lines are gone at 33, 50, 58 and 67%, and a tree in front of the camera looks half-transparent with SR and with
   RR. With SR it also flickers less (37 to 42% of its blocks against 53%), with RR as before. No cost could be measured: the GPU
   needs 9.85 ms a frame at 50% against 9.84 without, and 11.96 against 12.02 ms at 100%.
@@ -1341,8 +1343,8 @@ screen-door pattern.
 - **Cause.** 94 frames a second through 32 positions is 2.9 Hz, and the rate follows the number of positions (18 give 5 Hz). Thin
   detail is hit by some positions and missed by others. DLSS evens that out as far back as it remembers: M and L about 12 frames, K
   and J 16 and more. In a longer cycle it knows only the latest part, and the picture goes up and down with the cycle. Soft
-  shadow edges looked like the cause at first, but the patches lie in fully lit ground. NVIDIA's 8 x (output / render size)^2 positions give 32 at 50% and
-  72 at 33%, where the game's DLSS runs M and L.
+  shadow edges looked like the cause at first, but the patches lie in fully lit ground. NVIDIA's 8 x (output / render size)^2
+  positions give 32 at 50% and 72 at 33%, just where its models are M and L.
 - **More positions draw still detail truer**, so the number should be as high as the model can hold, and evenly spread. With the
   real models on frames of the game, flicker, the same slightly blurred, and the error of the still picture in 1/100 stops:
 
@@ -1374,9 +1376,24 @@ screen-door pattern.
 
 - **How the camera follows.** The position is Halton(counter + 1) of the TAA filter. The add-on sets the cycle to 2048 and writes the
   counter after every TAA (`src/taa_jitter.*`), with the numbers of the series' points nearest to the places it wants, at most 0.02
-  render pixels off. `jitterinfo` counts the frames in which the
-  scene's constants name another position: 3 of 44,000 in a run with many changes of the settings, 17 at the beginning of one start,
-  else none. DLSS is told the counter's.
+  render pixels off.
+- **What DLSS is told.** The list with the TAA has no scene draws. While it is recorded, the offset can come from the counter or from
+  the constants of the latest scene draw in another list. What the picture was drawn with shows once the lists are submitted, in the
+  last scene list before the TAA's. In seven starts of the release, with walking, a fight, a death and its loading screen, the counter
+  was right in 27,247 frames and wrong in 6, each at a change of the render scale, when the positions are swapped. The constants were
+  a frame old in 1,122, most of them in the first seconds after loading. Up to 0.4.5 DLSS was told the constants until the filter was
+  found, some three seconds after the first frame, and until both had agreed 60 times. At 100% without Ray Reconstruction the filter
+  was never looked for. So the offset was wrong in 177 to 345 frames of the first seconds at 50% (six starts), and in 113 of the first
+  1,266 at 100%. Now the counter counts from the first frame (`JitterCheck`). `jitterinfo` and the problem report say how often DLSS
+  was told right. If a game update changes the counter's meaning, the constants take over after 60 frames.
+- **Until the filter is found** the game goes through its own eight positions in order, so the one the last frame was drawn with tells
+  the next. That was right in all 148 frames that needed it, and in all 3,239 of a build that never looks for the filter.
+- **Finding the filter.** Several objects of its class exist from the start of the game, all off. The one that gets used comes on while
+  the world loads. The search starts with the game, every second at first and later every five, and at once when a frame had to do
+  without. It found the filter 0.1 to 7 seconds before the first frame, and up to 0.6 seconds after it when the game had been in the
+  menu for longer. It reads only pages that are in memory (`QueryWorkingSetEx`): 5.4 GB in 0.6 to 0.8 seconds, on one thread of low
+  priority. Up to 0.4.5 it read all 15 to 20 GB the game had reserved. Windows backs a page with real memory at the first read, and
+  the game went from 6.1 GB in memory (at 100%, without the search) to 14.7 GB (at 50%).
 - **Two thirds.** 0.67 of 3840 gave 2572 pixels, and the samples landed in other places in every output pixel. It now means two
   thirds: 2560, where every output pixel gets the same eight.
 - **Repeat it** with `tools/dlss_bench/jitter_cycles.py` (steps in its README). Use the game's own frames: positions tuned on a

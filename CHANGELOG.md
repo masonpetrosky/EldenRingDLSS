@@ -3,16 +3,23 @@
 ## 0.4.6 (2026-12-22)
 
 - From 0.4.3, 0.4.4 or 0.4.5, replace only `EldenRingDLSS.addon64`. The NVIDIA files and ReShade 6.9.1 stay the same. Keep your
-  INI files: both changes below are on without a new entry.
+  INI files: the two new settings are on without an entry.
 - **Distant grass and ground hold still at Performance and Ultra Performance.** The camera's jitter repeated only every 32 (50%)
   or 64 frames (33%), but the DLSS models that NVIDIA runs there remember about 12, so thin detail grew brighter and darker with
   it, about three times a second. It now goes through 12 positions there. In a test view at 4K, visibly flickering pixels fell
-  from 21 and 33% (two starts) to 2 and 4% of the grass about 70 m away at 50%, and from 38 to 7% at 33%. Model K gets 16 to 24 evenly spread
-  positions, which draw still detail more exactly. `EvenJitter=0` brings back the old order.
+  from 21 and 33% (two starts) to 2 and 4% of the grass about 70 m away at 50%, and from 38 to 7% at 33%. Model K gets 16 to 24
+  evenly spread positions, which draw still detail more exactly. `EvenJitter=0` brings back the old order.
 - **Things that fade look half-transparent.** The game fades trees close to the camera, far trees and distant grass by leaving out
   pixels in a fixed pattern. DLSS showed that as a screen door in front of you and as combs and slanted lines in far trees. The
   pattern now moves every frame, so DLSS averages it, with Super Resolution and Ray Reconstruction, at no measurable cost.
   `SmoothFades=0` leaves the game's pattern. [What was found](docs/recon.md#fading-by-pattern-changed-in-046).
+- These two have a checkbox in the overlay, so you can compare on the spot.
+- **The game takes about 8 GB less memory while upscaling.** The add-on looks through the game's memory once for the game's camera.
+  Since 0.1.0 it also read what the game had only reserved, and Windows then has to back that with real memory: with upscaling or Ray
+  Reconstruction on, the game grew from 6 to 14.7 GB on the test PC. Now it stays at 6 to 6.6 GB.
+- **DLSS knows the right camera position from the first frame.** For some seconds after each start it was often told the position of
+  the frame before (180 to 350 frames on the test PC), and at 100% scale without Ray Reconstruction that could also happen later. It
+  makes the picture shake or softens it. [What was found](docs/recon.md#the-order-of-the-jitter-changed-in-046).
 - `RenderScale=0.67` now means exactly two thirds: 2560x1440 for 4K instead of 2572x1448.
 - Not better: with ray tracing on, the noise of its shadows still makes some grass flicker at 50%. At 33%, very thin edges look
   slightly more stepped than before.

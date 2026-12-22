@@ -1,5 +1,36 @@
 # Elden Ring DLSS handoff
 
+## 0.4.6 · 2026-12-22
+
+The package was tested on 2026-12-22 from its own zip: offline me3 profile, save copy, ReShade 6.9.1, game 1.17.2, RTX 5070 Ti with
+driver 621.47, 4K. SHA-256 of `EldenRingDLSS-0.4.6.zip`: 658400e004008a73937e22fef30a57f6bfaa4e26bae959e372de4366f0307060.
+That file is the release. Repeat the checks after a rebuild.
+
+- **Steady distant grass and smooth fading** (`EvenJitter`, `SmoothFades`; [recon.md](recon.md#the-order-of-the-jitter-changed-in-046)).
+  The flicker was measured before and after at 33, 50, 58, 67, 77 and 100% and with ray tracing Low and Maximum, the fading also with
+  RR, all with development builds in one view: the valley from the chapel outside the Stranded Graveyard. In the release both
+  checkboxes switch at once and save.
+- **Camera offset.** In seven starts DLSS was told the right one in 27,399 frames and a wrong one in 6, each at a change of the render
+  scale. In two of them, after a longer stay in the menu, the filter was found half a second late, and the order of the game's own
+  positions covered it.
+- **Memory.** 6.1 to 6.6 GB in the world in every run. With 0.4.5's search it was 14.7 GB.
+- **RT Maximum, RR and FG 2x** at 50% as a fresh install. 1,318 frames, 0 failed, RR and FG running, 135,125 passes corrected, 0
+  constants dropped. Shadow and AO rays redirected, 0 failed or unmapped, `missing` 0.
+- **Upgrade.** Only the add-on replaced over 0.4.5's settings file, which has neither of the new keys. Both changes are on, with 12
+  positions at 50% and 18 at 67%. The picture is the same at 50, 67 and 100% and without DLSS.
+- **HDR and SDR.** The runs above were in HDR10. One start with HDR off gave the same picture at 50, 67 and 100% and without DLSS (mean
+  difference under 2 of 255), with 669,702 passes corrected and 0 failed.
+- **Combat, death and loading** at 50% with ray tracing off: the Tree Sentinel, the death and the respawn. The picture stayed clean, and
+  all 12,610 offsets were right, also after the loading screen, where the constants were a frame old 152 times.
+- **Problem report.** 3.6 MB in HDR with RR and FG, 4.4 MB in SDR, with no user name, PC name or Steam ID in them. New is the line
+  "Camera offsets".
+- **Not covered:** other GPUs, places beyond the start of Limgrave, and long sessions.
+- **Known, not fixed.** With ray tracing on, some grass still flickers at 50%, the noise of its few shadow rays. At 33%, very thin edges
+  look slightly more stepped than before.
+- **Lead for Frame Generation.** Streamline also gets the camera from the constants of the latest scene draw while the TAA is recorded.
+  In one run with FG they were a frame old in 214 of the first 450 frames counted and in none of 8,450 later ones. The right ones are
+  known when the lists are submitted.
+
 ## 0.4.5 · 2026-12-21
 
 The package was tested on 2026-12-21 from its own zip: offline me3 profile, save copy, ReShade 6.9.1, game 1.17.2, RTX 5070 Ti with

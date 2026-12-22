@@ -568,6 +568,96 @@ void CheckJitterSets() {
   check_grid(6, 4, kGrid6x4);
 }
 
+void CheckJitterCheck() {
+  using erdlss::JitterCheck, erdlss::JitterOffset;
+  JitterCheck check;
+  // A frame drawn with `drawn`, and what DLSS was told for it.
+  const auto told = [&](const JitterOffset* counter, JitterOffset constants, JitterOffset drawn) {
+    const JitterCheck::Frame frame = check.Record(counter, constants, 1920, 1080);
+    check.SubmitScene(0.9f, 0.9f);  // an earlier list of another frame: the last one before the TAA counts
+    check.SubmitScene(drawn.x * 2 / 1920, -drawn.y * 2 / 1080);
+    check.SubmitTaa(frame, 1);
+    return frame.told;
+  };
+  const auto is = [](JitterOffset a, JitterOffset b) { return a.x == b.x && a.y == b.y; };
+  const auto counts = [&](const char* text) { return check.status().find(text) != std::string::npos; };
+  const JitterOffset now{0.25f, -0.125f}, before{-0.375f, 0.4375f};
+  Check(is(told(nullptr, before, now), before) && counts("0 right, 1 wrong (") && counts("not known 1,") &&
+            check.samples().size() == 1, "the scene constants while nothing else is known");
+  check.Reset();
+  Check(is(told(&now, before, now), now) && counts("1 right, 0 wrong (") && check.samples().empty(),
+        "the counter from the first frame, whatever the constants say");
+  for (int i = 0; i < 1000; ++i) told(&now, before, now);
+  Check(is(told(&now, before, now), now) && !counts("NOT TRUSTED"), "stale constants never cast doubt on the counter");
+  for (int i = 0; i < 1000; ++i) told(&before, before, now);
+  Check(!counts("NOT TRUSTED"), "nor do frames that neither source has right");
+  for (int i = 0; i < JitterCheck::kDoubts - 1; ++i) told(&before, now, now);
+  told(&now, before, now);
+  Check(!counts("NOT TRUSTED"), "one right frame ends the doubts");
+  for (int i = 0; i < JitterCheck::kDoubts; ++i) Check(is(told(&before, now, now), before), "the counter until it has failed long enough");
+  Check(is(told(&before, now, now), now) && counts("NOT TRUSTED"), "then the constants");
+  told(&now, now, now);
+  Check(is(told(&now, before, now), now) && !counts("NOT TRUSTED"), "and the counter again once it is right");
+  check.Reset();
+  const JitterCheck::Frame frame = check.Record(&now, before, 1920, 1080);
+  check.SubmitTaa(frame, 1);
+  check.SubmitTaa({}, 1);
+  Check(counts("0 right, 0 wrong ("), "no verdict without a scene list or a TAA");
+
+  // Until the filter is found the game goes through its own positions, so each frame tells the next, however old the constants
+  // are, also across a frame without a verdict and with two frames on their way.
+  JitterCheck order;
+  const auto position = [](uint32_t taa) {
+    const uint32_t number = (taa + 3) % 8 + 1;
+    return JitterOffset{erdlss::Halton(number, 2) - 0.5f, erdlss::Halton(number, 3) - 0.5f};
+  };
+  const auto submit = [&](const JitterCheck::Frame& taa, uint32_t i, bool scene) {
+    if (scene) order.SubmitScene(position(i).x * 2 / 1920, -position(i).y * 2 / 1080);
+    order.SubmitTaa(taa, i);
+  };
+  for (uint32_t i = 0; i < 40; ++i) submit(order.Record(nullptr, position(i + 7), 1920, 1080), i, i % 10 != 5);
+  for (uint32_t i = 40; i < 60; i += 2) {
+    const JitterCheck::Frame first = order.Record(nullptr, position(i + 7), 1920, 1080);
+    const JitterCheck::Frame second = order.Record(nullptr, position(i + 7), 1920, 1080);
+    submit(first, i, true);
+    submit(second, i + 1, true);
+  }
+  Check(order.status().find("55 right, 1 wrong (the filter's counter 0 right, 0 wrong, not known 56, then the game's order 55 right, "
+                            "0 wrong;") == 0, "the game's order from the second frame on");
+}
+
+// The search for the TAA filters finds an object in the middle of reserved memory and leaves the unused pages around it unused.
+void CheckFilterSearch() {
+  constexpr size_t kPage = 4096, kPages = 8192;
+  auto* const memory = static_cast<uint8_t*>(VirtualAlloc(nullptr, kPages * kPage, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+  Check(memory != nullptr, "memory for the search");
+  if (memory == nullptr) return;
+  const auto in_memory = [&] {
+    std::vector<PSAPI_WORKING_SET_EX_INFORMATION> pages(kPages);
+    for (size_t i = 0; i < kPages; ++i) pages[i].VirtualAddress = memory + i * kPage;
+    Check(QueryWorkingSetEx(GetCurrentProcess(), pages.data(), static_cast<DWORD>(pages.size() * sizeof(pages[0]))),
+          "ask which pages are in memory");
+    return std::ranges::count_if(pages, [](const auto& page) { return page.VirtualAttributes.Valid != 0; });
+  };
+  const uintptr_t vtable = reinterpret_cast<uintptr_t>(memory) + 0x1230;  // any value that nothing else holds
+  const auto plant = [&](size_t offset, uint32_t mode, uint32_t phases) {
+    std::memcpy(memory + offset, &vtable, 8);
+    std::memcpy(memory + offset + 0xC, &mode, 4);
+    std::memcpy(memory + offset + 0x64, &phases, 4);
+    return reinterpret_cast<uintptr_t>(memory) + offset;
+  };
+  const uintptr_t used = plant(5000 * kPage + 0xAC0, 4, 8), unused = plant(5000 * kPage + 0xEC0, 3, 8);
+  const uintptr_t last = plant(5002 * kPage - 0x140, 3, 2048);
+  plant(6000 * kPage + 0x10, 977423648, 8);  // the value alone, amid other data
+  Check(in_memory() == 3, "three pages in use before the search");
+  uint64_t read = 0;
+  const std::vector<uintptr_t> found = erdlss::TaaJitter::FindObjects(vtable, &read);
+  Check(found == std::vector<uintptr_t>{used, unused, last}, "every filter, and nothing else");
+  Check(in_memory() == 3, "the search leaves unused pages alone");
+  Check(read >= 3 * kPage, "it read the pages in use");
+  VirtualFree(memory, 0, MEM_RELEASE);
+}
+
 void CheckRrTransitions() {
   const auto rr_steps = [](uint32_t width, uint32_t height) {
     const auto numbers = ChooseJitter(width, height, 3840, 2160, 6, true, true);
@@ -1527,6 +1617,8 @@ int wmain(int argc, wchar_t** argv) {
     CheckRestBlur();
     CheckWeatherParticles();
     CheckJitterSets();
+    CheckJitterCheck();
+    CheckFilterSearch();
     CheckRrTransitions();
     CheckRayBindings();
     CheckRayTableAddresses();

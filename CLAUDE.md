@@ -4,15 +4,18 @@ Start here. This page is for any agent and stays short: update it when the state
 docs below. This repository is public, so per-machine notes, player reports and unpublished plans go in
 `docs/handoff.local.md` (git-ignored; read its "Current state" section if it exists).
 
-## State (2026-12-21)
+## State (2026-12-22)
 
 - A ReShade add-on (D3D12, C++) loaded offline through me3. It replaces Elden Ring's TAA with DLSS or Ray
   Reconstruction (RR), and adds motion vectors for foliage, trees and characters, native-size water reflections, our own
   shadow and AO rays, Reflex and optional Frame Generation (FG).
-- Released: **0.4.5** (2026-12-21, tag `v0.4.5`) on GitHub and Nexus 11315. Needs ReShade 6.9.1 with full
+- Released: **0.4.6** (2026-12-22, tag `v0.4.6`) on GitHub and Nexus 11315. Needs ReShade 6.9.1 with full
   add-on support (API 21); ships DLSS 310.9.16. Tested on game 1.17.2 (`eldenring.exe` 2.7.2.0).
-- 0.4.5 added problem reports (F8 saves a zip), works around light that drops out after loading (`LightZoneFix`) and corrects only
-  the constants a pass reads. What its zip passed in the game, and what was not covered: `docs/handoff.md`, first section.
+- 0.4.6 holds distant grass still at 50% and 33% (`EvenJitter`: camera positions chosen for the running DLSS model) and shows what
+  the game fades as half-transparent (`SmoothFades`: its dither pattern moves every frame). DLSS is told the right camera offset from
+  the first frame, and the game takes 8 GB less memory while upscaling. 0.4.5 added problem reports (F8 saves a zip) and works around
+  light that drops out after loading (`LightZoneFix`). What the zip passed in the game, and what was not covered:
+  `docs/handoff.md`, first section.
 
 ## Where to look
 
@@ -23,10 +26,10 @@ Search the long documents by heading and read only the section you need.
 | Latest release checks and what to retest | `docs/handoff.md`, down to "Historical notes" (the rest is October 2026) |
 | Player symptoms, first checks, reporting | `docs/support.md` |
 | Reading a player's report zip | `python tools/light_watch.py <report.zip>`; `docs/handoff.md`, "Problem reports" |
-| TAA inputs, upscaling, wind and character motion, water, FG, particles | `docs/recon.md` (94 KB) |
+| TAA inputs, upscaling, wind and character motion, water, FG, particles, fading, jitter | `docs/recon.md` (107 KB) |
 | Ray tracing, RR, our ray generation shaders, GPU profile | `docs/raytracing.md` (40 KB) |
 | Settings, limits, building, installing | `README.md` |
-| SR and RR model timings | `tools/dlss_bench/README.md` |
+| SR and RR model timings, comparing jitter positions with the real models | `tools/dlss_bench/README.md` |
 | Recording one-frame flashes, and what the recorder misses | `tools/flash_watch/README.md` |
 
 Code: `src/addon.cpp` holds the ReShade events and the frame flow; `dlss`, `render_scale`, `stretch`, `taa_jitter`, `fade_pattern` do the
@@ -60,6 +63,11 @@ pwsh tools/package.ps1                                         # release zip in 
   session leaves HDR off in the game's settings.
 - A bound register the shader does not declare still holds some earlier pass's memory. Check `src/shader_registers.hpp` before editing
   or reading constants by slot.
+- Reading memory the game has only reserved makes it real: one full scan of its heaps added 8 GB to the game. Scan pages that are in
+  memory (`TaaJitter::FindObjects`), and compare the game's memory with and without a change like that.
+- While a list is recorded, the constants of other lists can be a frame old. What a frame was drawn with shows at submission.
+- Tune the DLSS jitter on frames of the game (`tools/dlss_bench/jitter_cycles.py`): a smoother test picture misled us. Judge flicker
+  in the running game, since a replayed loop jumps where it ends.
 - Faults can come in stretches: the light drop-out showed in 15 of 17 starts in one hour and in 1 of 10 after it. Mix starts with and
   without a change and compare only within the same stretch.
 - Wind gusts change motion within frames, so A/B foliage by alternating frames (`treebatch alternate`), not by separate dumps.
@@ -79,13 +87,14 @@ pwsh tools/package.ps1                                         # release zip in 
 
 ## Open
 
-1. **Next: the picture at 50%.** Soft shadow edges on grass shimmer, and some far trees show combs and slanted lines (`docs/handoff.md`,
-   "Known, not fixed"). Start with the raw shadow mask per jitter position and the game's dither of far trees (`g_DitherTexture`, t38).
-2. Watch for player reports on 0.4.5 (Nexus posts, GitHub issues). For faults we cannot reproduce, ask for a report zip instead of
+1. With ray tracing on, some grass still flickers at 50%, the noise of its few shadow rays (`docs/raytracing.md`, "Boiling grass").
+   0.4.6 calmed only the ground farther away there.
+2. Watch for player reports on 0.4.6 (Nexus posts, GitHub issues). For faults we cannot reproduce, ask for a report zip instead of
    hunting them in long play sessions.
 3. Brief dark flashes at high frame rates: no reliable reproducer, so claim no fix (`docs/support.md`). Record suspects with
    `tools/flash_watch`; Mistwood is the next place to try.
 4. Shadows that step now and then at Summonwater Village, separate from the game's own static HDR dither grid (`docs/raytracing.md`).
 5. Waiting for affected systems: Proton startup (issue #1) and Proton FG, DSR on laptops, other loaders.
-6. The Limgrave forest measured 48.8 fps on 2026-10-21 (4K, 50%, ray tracing Maximum); our rays through foliage were the
+6. Frame Generation gets its camera from constants that can be a frame old (`docs/handoff.md`, 0.4.6, last point).
+7. The Limgrave forest measured 48.8 fps on 2026-10-21 (4K, 50%, ray tracing Maximum); our rays through foliage were the
    largest saving left (`docs/raytracing.md`, "GPU profile").

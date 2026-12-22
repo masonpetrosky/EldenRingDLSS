@@ -1,6 +1,6 @@
 # Elden Ring DLSS
 
-**Updating to 0.4.5?** From 0.4.3 or 0.4.4, replace only `EldenRingDLSS.addon64` and keep your INI files.
+**Updating to 0.4.6?** From 0.4.3, 0.4.4 or 0.4.5, replace only `EldenRingDLSS.addon64` and keep your INI files.
 From 0.4.1 or 0.4.2, replace `EldenRingDLSS.addon64`, `nvngx_dlss.dll` and `nvngx_dlssd.dll` together.
 Use [ReShade 6.9.1 with full add-on support](https://reshade.me/). On 6.8 or 6.9.0, also replace
 `ReShade64.asi` with the full add-on build of 6.9.1.
@@ -67,14 +67,15 @@ bushes and 0.3-0.4 ms for characters at 4K and 50% (`-Round mvcost`), and about 
   Balanced, 0.67 = Quality). Everything after the TAA was queued by the engine at the render size; the add-on
   corrects those passes per draw (viewports, scissors, resolution constants), stretches the render-size inputs they
   read, and decides at submission time (with GPU predicates) for command lists that land on either side of the TAA.
-- **Camera jitter that suits the DLSS model** (`EvenJitter=1`): while upscaling, the camera goes through 12 to 24 evenly spread
-  positions, about as many as the running model remembers. In a longer cycle distant grass and ground shimmer in step with it,
-  most with M and L, usually NVIDIA's choice at 50% and 33% ([details](docs/recon.md#the-order-of-the-jitter-changed-in-046)). Ray
-  Reconstruction gets the 32 or more it asks for. DLSS is told the position from the TAA filter's own counter (the scene
-  constants are sometimes a frame stale, which presets M and L show as judder).
-- **Smooth fading** (`SmoothFades=1`): the game fades trees close to the camera, far trees and distant grass by leaving out
-  pixels in a fixed pattern, which DLSS shows as a screen door, combs and slanted lines. The add-on moves the pattern every
-  frame, and DLSS averages it to half-transparent, with Super Resolution and Ray Reconstruction
+- **Camera jitter that suits the DLSS model** (`EvenJitter=1`, also in the overlay): while upscaling, the camera goes through
+  12 to 24 evenly spread positions, about as many as the running model remembers. In a longer cycle distant grass and ground
+  shimmer in step with it, most with M and L, usually NVIDIA's choice at 50% and 33%
+  ([details](docs/recon.md#the-order-of-the-jitter-changed-in-046)). Ray Reconstruction gets the 32 or more it asks for. DLSS
+  is told the position from the TAA filter's own counter (the scene constants are sometimes a frame stale, which presets M and
+  L show as judder).
+- **Smooth fading** (`SmoothFades=1`, also in the overlay): the game fades trees close to the camera, far trees and distant
+  grass by leaving out pixels in a fixed pattern, which DLSS shows as a screen door, combs and slanted lines. The add-on moves
+  the pattern every frame, and DLSS averages it to half-transparent, with Super Resolution and Ray Reconstruction
   ([details](docs/recon.md#fading-by-pattern-changed-in-046)).
 - **Water reflections at the native size while upscaling** (`WaterReflections=1`, also in the overlay): the game
   traces the water's screen-space reflections at half the render size, so at 50% they had a quarter of the native
